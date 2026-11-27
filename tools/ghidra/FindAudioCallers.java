@@ -59,7 +59,8 @@ public class FindAudioCallers extends GhidraScript {
     private static boolean isAudioApi(Function f) {
         String n = f.getName(true);
         String raw = f.getSymbol().getName();
-        return n.startsWith("nn::audio::") || raw.contains("2nn5audio");
+        // Imports are named "<EXTERNAL>::nn::audio::X" by the Switch loader.
+        return n.contains("nn::audio::") || raw.contains("2nn5audio");
     }
 
     private static String pretty(Function f) {

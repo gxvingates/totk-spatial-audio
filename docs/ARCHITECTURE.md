@@ -132,3 +132,27 @@ Key details:
    7.1.4 and on headphones.
 
 Phases 1–3 only touch emulator code. Phases 4–5 need devkitPro, Ghidra and your ExeFS dump.
+
+## 4. RE findings: TotK 1.0.0 `main` (build 082CE09B…)
+
+Ghidra 12.1.2 + SwitchLoader, full auto-analysis (~72 min). `tools/ghidra/FindAudioCallers.java`
+finds 546 imported `nn::audio` functions (named `<EXTERNAL>::nn::audio::X`), called from 85
+functions in `main`.
+
+**TotK pans through splitters, not `SetVoiceMixVolume`.** Each voice is routed into a splitter
+(`AcquireSplitter` + `SetVoiceDestination`), and per-channel gains are written with
+`SetSplitterMixVolume`. So the game's 3D panner is one of the two callers of
+`SetSplitterMixVolume`. Hook candidates:
+
+| Address | Calls | Likely role |
+|---|---|---|
+| `710095a160` | SetSplitterMixVolume | panner / gain writer (candidate 1) |
+| `71012707d4` | SetSplitterMixVolume | panner / gain writer (candidate 2) |
+| `71029e181c` | AcquireSplitter, SetVoiceDestination | voice -> splitter routing |
+| `71029e1658` | SetVoiceDestination | voice routing |
+| `71012332a4`, `71012333c8`, `71029dd458` | SetSplitterDestination | splitter -> submix routing (dry bus vs effect sends) |
+| `7100f89150` | AcquireVoiceSlot | voice creation (VoiceType* -> renderer voice id) |
+| `7100c9d5f4` | SetVoiceVolume | voice volume / distance attenuation |
+
+Next: decompile the two SetSplitterMixVolume callers, walk up to the emitter/listener position
+inputs, and confirm with a runtime trace.
