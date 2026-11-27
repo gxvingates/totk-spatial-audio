@@ -1,0 +1,30 @@
+# Never commit game code, keys, dumps or analysis databases.
+*.nso
+*.nca
+*.xci
+*.nsp
+*.keys
+prod.keys
+title.keys
+exefs/
+exefs-*/
+romfs/
+*.gpr
+*.rep/
+*.lock
+*.lock~
+
+# Build output
+build/
+out/
+*.nss
+*.elf
+*.map
+/plugin/deploy/
+
+# Editors / OS
+.vs/
+.vscode/
+*.user
+.DS_Store
+Thumbs.db
