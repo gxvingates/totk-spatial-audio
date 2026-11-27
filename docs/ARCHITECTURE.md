@@ -169,3 +169,33 @@ inputs, and confirm with a runtime trace.
 - Plugin hook options: (a) hook the `+0x1f8` writer to capture position before panning;
   (b) as a fallback, intercept at `710095a160` and zero the dry gains for spatialised voices
   (the emulator already skips their pan).
+
+### Runtime trace: Eden GDB stub + LLDB write watchpoint (1.0.0)
+
+`tools/lldb/watch_gains.py` breaks in the gain applier, finds live channel objects, and
+watches `obj+0x1f8` for writes. In Eden, `main` loads at `0x800dd000`; Ghidra uses
+`0x7100000000`. Every write comes from one place:
+
+1. **`7100c1d868`: gain-command handler** (audio thread, reached through a vtable, so not
+   found by auto-analysis; created by hand). The command carries 6 gains at `+0x8`, the
+   channel-object handle at `+0x20` and the channel index at `+0x24`. It stores the gains at
+   channel `+0x1f8` with `__atomic_store` (an SDK routine, outside `main`, which is why static
+   search missed it). Its vtable is `71044f4730` (slot 10).
+2. **`71009c67b8`: per-sound panner / gain builder** (sound thread). For each output channel
+   it fills a 6-float gain row in `DAT_710463e9a0`:
+   - if `sound+0x148` holds a **panner object**, through its virtual `+0x10`
+     `(panner, out_gains[6], sound, src_channel, idx)`. This is the 3D path;
+   - otherwise through `FUN_71009b3520` (static layout table from `sound+0x140`).
+   It then scales by the per-channel volume and posts a gain command only if the gains changed.
+3. **`71009c5300`: per-sound update.** It calls `FUN_71009c5d70(*(sound+0x140)+0x68,
+   sound+0x40, sound+0x80)` (likely the emitter → listener-space transform), then volume curves,
+   then `71009c67b8`.
+
+Observed live gains: a moving source went `L/R 0.241 → 0.349 → 0.500 → 0.567`, with the
+surrounds fading. A stereo source showed (+g, −g) pairs (mid/side-style encoding).
+
+**Plugin hook plan:** hook `71009c67b8`. For positional sounds (`sound+0x148 != 0`), read the
+listener-space position the panner consumes, map the channel object (`+0x124` handle → channel
+`+0x80` = `nn::audio::VoiceType`) to the renderer voice id, and send {voice id, position} to
+`spatial:u`. Still to confirm: which of `sound+0x40` / `+0x80` holds the listener-relative
+position (check with a live trace while moving the camera).
