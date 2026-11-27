@@ -199,3 +199,27 @@ listener-space position the panner consumes, map the channel object (`+0x124` ha
 `+0x80` = `nn::audio::VoiceType`) to the renderer voice id, and send {voice id, position} to
 `spatial:u`. Still to confirm: which of `sound+0x40` / `+0x80` holds the listener-relative
 position (check with a live trace while moving the camera).
+
+## 5. Emulator-side hooks (implemented)
+
+Two `svc` traps, patched in by `mod/SpatialAudio` and handled in
+`emulator/src/core/hle/kernel/svc/svc_totk_spatial.cpp`:
+
+| Version | Point hook (svc) | Sound hook (svc) | Entry reg | Emitter / listener on stack | Prologue |
+|---|---|---|---|---|---|
+| 1.0.0 `082CE09B` | `main+0xA5CE9C` (0xE0) | `main+0x9C67B8` (0xE1) | x27 | `[x29-0x88]` / `[x29-0xd8]` | `sub sp,#0xd0` |
+| 1.1.0 `D5AD6AC7` | `main+0x98B010` (0xE2) | `main+0x9D586C` (0xE3) | x26 | `[x29-0x98]` / `[x29-0xc8]` | `sub sp,#0xe0` |
+
+The 1.1.0 functions were found by register-agnostic instruction fingerprints (`FuncSig.java`,
+0.907 / 0.775 similarity). The struct offsets are identical, and the SDK is the same build
+(`B9046C31`).
+
+Listener matrix `x24` is row-major 3x4. Listener-local = `R^T (E - L)`, which already matches
+Windows Spatial Audio axes (+x right, +y up, -z forward). Each object's volume is the game's own
+dry gain, `sqrt(sum mix_volume^2)`.
+
+Measured in game: about 18 active 3D sounds, about 55% positioned through the hook, and 7–10
+simultaneous Atmos objects. The rest stay on TotK's own 5.1 pan, probably shape/area sounds whose
+points take another path. Next target.
+
+Demo switches: `EDEN_SPATIAL_SOLO=1` (mute the bed) and `EDEN_SPATIAL_HEIGHT=n` (scale elevation).

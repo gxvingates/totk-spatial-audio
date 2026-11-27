@@ -156,6 +156,17 @@ public:
         for (std::size_t i = 0; i < OverflowSpeakers.size(); ++i) {
             speaker_vectors[i] = SpeakerVector(OverflowSpeakers[i]);
         }
+        // Demo switches for verifying object audio by ear:
+        //   EDEN_SPATIAL_SOLO=1    mute the channel bed; only positioned objects are heard
+        //   EDEN_SPATIAL_HEIGHT=n  multiply each object's up/down offset by n
+        solo_objects = std::getenv("EDEN_SPATIAL_SOLO") != nullptr;
+        if (const char* h = std::getenv("EDEN_SPATIAL_HEIGHT")) {
+            height_scale = std::clamp(static_cast<f32>(std::atof(h)), 0.0f, 20.0f);
+        }
+        if (owns_objects && (solo_objects || height_scale != 1.0f)) {
+            LOG_INFO(Audio_Sink, "Spatial: demo mode, solo objects={} height x{}", solo_objects,
+                     height_scale);
+        }
         if (owns_objects && std::getenv("EDEN_SPATIAL_TEST") != nullptr) {
             test_source = std::make_unique<Spatial::TestObjectSource>();
             LOG_INFO(Audio_Sink, "Spatial: EDEN_SPATIAL_TEST set, playing test objects");
@@ -355,6 +366,9 @@ private:
         bed.assign(static_cast<std::size_t>(frames) * BedChannels, 0);
         if (!paused) {
             ProcessAudioOutAndRender(bed, frames);
+            if (solo_objects) {
+                std::fill(bed.begin(), bed.end(), s16{0});
+            }
         }
         for (std::size_t c = 0; c < BedChannels; ++c) {
             f32* out = GetObjectBuffer(statics[c].Get(), frames);
@@ -388,7 +402,9 @@ private:
                 if (b.samples.size() < frames) {
                     return;
                 }
-                pending.push_back(Pending{b.key, b.position, b.volume, b.priority,
+                Spatial::Position pos = b.position;
+                pos[1] *= height_scale;
+                pending.push_back(Pending{b.key, pos, b.volume, b.priority,
                                           {b.samples.begin(), b.samples.begin() + frames}});
             });
         }
@@ -537,6 +553,8 @@ private:
     std::unique_ptr<Spatial::TestObjectSource> test_source;
     WAVEFORMATEX format{};
     HANDLE event{};
+    bool solo_objects{false};
+    f32 height_scale{1.0f};
     u64 passes{};
     u32 heartbeat{};
     u64 wait_timeouts{};

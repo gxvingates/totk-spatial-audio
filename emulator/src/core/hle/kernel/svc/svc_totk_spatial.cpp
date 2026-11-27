@@ -4,7 +4,7 @@
 // Emulator-side hooks that give TotK's positional sounds their real 3D positions.
 //
 // Hook "point" runs where TotK's sound engine has just computed one emitter point and the
-// listener for a contributor entry (FUN_7100a5ca2c in 1.0.0). We record, per entry, the nearest
+// listener for a contributor entry (FUN_7100a5ca2c in 1.0.0, FUN_710098ab84 in 1.1.0). We record, per entry, the nearest
 // emitter point in listener space.
 //
 // Hook "sound" runs at the start of TotK's per-sound gain builder (FUN_71009c67b8 in 1.0.0).
@@ -76,13 +76,36 @@ constexpr Layout Totk100{
     .voiceinfo_node_id = 0x44,
 };
 
+// TotK 1.1.0 (main D5AD6AC7...): same structs and SDK (B9046C31) as 1.0.0. The point hook lives in
+// FUN_710098ab84 at 0x710098b010 with a different frame layout and the entry in x26; the sound
+// hook is FUN_71009d586c, whose prologue reserves 0xe0.
+constexpr Layout Totk110{
+    .emitter_fp_offset = -0x98,
+    .listener_fp_offset = -0xc8,
+    .entry_reg = 26,
+    .listener_reg = 24,
+    .sound_prologue_sp = 0xe0,
+    .sound_3d = 0x140,
+    .sound3d_entries = 0x80,
+    .sound_holder = 0xe8,
+    .holder_voice = 0xe0,
+    .voice_list_head = 0xf8,
+    .voice_list_count = 0x100,
+    .voice_list_delta = 0x104,
+    .channel_voicetype = 0x80,
+    .voiceinfo_node_id = 0x44,
+};
+
 const Layout* LayoutFor(u32 imm) {
     switch (imm) {
     case 0xE0:
     case 0xE1:
         return &Totk100;
+    case 0xE2:
+    case 0xE3:
+        return &Totk110;
     default:
-        return nullptr; // 0xE2/0xE3 reserved for 1.1.0 once traced
+        return nullptr;
     }
 }
 
@@ -96,6 +119,29 @@ std::mutex g_points_mutex;
 std::unordered_map<u64, Point> g_points; // contributor entry -> nearest point this update
 std::unordered_map<u32, u32> g_serials;  // node id -> serial of the sound currently on it
 std::unordered_map<u32, u64> g_owner;    // node id -> sound object last seen on it
+
+// Diagnostics, logged every few seconds.
+struct Stats {
+    u64 points{}, sounds{}, with_3d{}, with_entries{}, with_point{}, with_voice{}, voices{};
+    u64 sound_types[4]{};
+    Clock::time_point last{};
+} g_stats;
+
+void MaybeLogStats() {
+    const auto now = Clock::now();
+    if (now - g_stats.last < std::chrono::seconds(5)) {
+        return;
+    }
+    if (g_stats.last != Clock::time_point{}) {
+        LOG_INFO(Kernel_SVC,
+                 "TotK spatial 5s: point-hooks={} sound-hooks={} 3d={} entries={} positioned={} "
+                 "voiced={} voices-tagged={} tracked-entries={}",
+                 g_stats.points, g_stats.sounds, g_stats.with_3d, g_stats.with_entries,
+                 g_stats.with_point, g_stats.with_voice, g_stats.voices, g_points.size());
+    }
+    g_stats = Stats{};
+    g_stats.last = now;
+}
 
 f32 AsF32(u32 bits) {
     return std::bit_cast<f32>(bits);
@@ -143,6 +189,8 @@ void HookPoint(Core::System& system, const Layout& L, ThreadContext& ctx) {
 
     const auto now = Clock::now();
     std::scoped_lock lk{g_points_mutex};
+    ++g_stats.points;
+    MaybeLogStats();
     auto& p = g_points[entry];
     // Several emitter points can feed one entry (area sounds); keep the nearest of this update.
     if (now - p.time > std::chrono::milliseconds(20) || dist < p.distance) {
@@ -159,9 +207,18 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
     if (sound == 0) {
         return;
     }
+    {
+        std::scoped_lock lk{g_points_mutex};
+        ++g_stats.sounds;
+        MaybeLogStats();
+    }
     const u64 s3d = mem.Read64(sound + L.sound_3d);
     if (s3d == 0) {
         return; // not a 3D sound
+    }
+    {
+        std::scoped_lock lk{g_points_mutex};
+        ++g_stats.with_3d;
     }
     const u64 list = mem.Read64(s3d + L.sound3d_entries);
     if (list == 0) {
@@ -171,6 +228,10 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
     const u64 entries = mem.Read64(list + 8);
     if (count == 0 || count > 16 || entries == 0) {
         return;
+    }
+    {
+        std::scoped_lock lk{g_points_mutex};
+        ++g_stats.with_entries;
     }
 
     Point best{};
@@ -196,6 +257,10 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
     if (!have) {
         return;
     }
+    {
+        std::scoped_lock lk{g_points_mutex};
+        ++g_stats.with_point;
+    }
 
     // Voices of this sound: holder -> sound voice -> intrusive list of channel objects.
     const u64 holder_ref = mem.Read64(sound + L.sound_holder);
@@ -203,6 +268,10 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
     const u64 svoice = holder ? mem.Read64(holder + L.holder_voice) : 0;
     if (svoice == 0) {
         return;
+    }
+    {
+        std::scoped_lock lk{g_points_mutex};
+        ++g_stats.with_voice;
     }
     const u32 channels = mem.Read32(svoice + L.voice_list_count);
     const s32 delta = static_cast<s32>(mem.Read32(svoice + L.voice_list_delta));
@@ -224,6 +293,10 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
                     ++s;
                 }
                 serial = s;
+            }
+            {
+                std::scoped_lock lk{g_points_mutex};
+                ++g_stats.voices;
             }
             bus.SetPlacement(node_id, AudioCore::Spatial::Placement{
                                           .position = best.local,
