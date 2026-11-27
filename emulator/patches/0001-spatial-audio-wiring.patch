@@ -46,7 +46,7 @@ index 9627bf2..67747bf 100644
          LOG_WARNING(Service_Audio, "{}", dump);
          last_dump = dump;
 diff --git a/src/audio_core/renderer/command/command_buffer.cpp b/src/audio_core/renderer/command/command_buffer.cpp
-index ca6a236..e139fb2 100644
+index ca6a236..cb5ff0e 100644
 --- a/src/audio_core/renderer/command/command_buffer.cpp
 +++ b/src/audio_core/renderer/command/command_buffer.cpp
 @@ -18,6 +18,7 @@
@@ -62,17 +62,27 @@ index ca6a236..e139fb2 100644
      cmd.volume = voice_info.volume;
      cmd.precision = precision;
 +    cmd.spatial_voice_id =
-+        voice_info.channel_count == 1 && Spatial::ObjectBus::Get().IsPlaced(voice_info.id)
-+            ? voice_info.id
++        voice_info.channel_count == 1 && Spatial::ObjectBus::Get().IsPlaced(voice_info.node_id)
++            ? voice_info.node_id
 +            : InvalidSpatialVoice;
  
      GenerateEnd<VolumeRampCommand>(cmd);
  }
 diff --git a/src/audio_core/renderer/command/command_generator.cpp b/src/audio_core/renderer/command/command_generator.cpp
-index 44f2665..eee7780 100644
+index 44f2665..64a2806 100644
 --- a/src/audio_core/renderer/command/command_generator.cpp
 +++ b/src/audio_core/renderer/command/command_generator.cpp
-@@ -17,6 +17,7 @@
+@@ -4,6 +4,9 @@
+ // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
++#include <cmath>
++#include <span>
+ #include "audio_core/common/audio_renderer_parameter.h"
+ #include "audio_core/renderer/behavior/behavior_info.h"
+ #include "audio_core/renderer/command/command_buffer.h"
+@@ -17,6 +20,7 @@
  #include "audio_core/renderer/effect/light_limiter.h"
  #include "audio_core/renderer/mix/mix_context.h"
  #include "audio_core/renderer/performance/detail_aspect.h"
@@ -80,18 +90,43 @@ index 44f2665..eee7780 100644
  #include "audio_core/renderer/performance/entry_aspect.h"
  #include "audio_core/renderer/sink/device_sink_info.h"
  #include "audio_core/renderer/sink/sink_context.h"
-@@ -234,7 +235,14 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
+@@ -234,7 +238,39 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
  
          voice_info.prev_volume = voice_info.volume;
  
 -        if (voice_info.mix_id == UnusedMixId) {
 +        // The spatial sink renders this voice as an audio object from its tapped dry signal, so
-+        // the game's channel panning is skipped. TODO: keep sends to effect submixes (reverb)
-+        // once TotK's mix graph is mapped.
-+        if (voice_info.channel_count == 1 && Spatial::ObjectBus::Get().IsPlaced(voice_info.id)) {
-+            if (voice_info.mix_id != UnusedMixId) {
++        // the game's channel panning is skipped. The overall gain the game asked for (distance
++        // attenuation, mix levels, pan law) is kept as the object's volume: sqrt(sum of squared
++        // mix volumes) of the loudest destination. TODO: keep sends to effect submixes (reverb).
++        if (voice_info.channel_count == 1 &&
++            Spatial::ObjectBus::Get().IsPlaced(voice_info.node_id)) {
++            f32 power{0.0f};
++            const auto sum_sq = [](std::span<const f32> v) {
++                f32 s{0.0f};
++                for (const f32 x : v) {
++                    s += x * x;
++                }
++                return s;
++            };
++            if (voice_info.mix_id == UnusedMixId) {
++                if (voice_info.splitter_id != UnusedSplitterId) {
++                    auto i{channel};
++                    auto destination{splitter_context.GetDestinationData(voice_info.splitter_id, i)};
++                    while (destination != nullptr) {
++                        if (destination->IsConfigured()) {
++                            power = std::max(power, sum_sq(destination->GetMixVolume()));
++                            destination->MarkAsNeedToUpdateInternalState();
++                        }
++                        i += voice_info.channel_count;
++                        destination = splitter_context.GetDestinationData(voice_info.splitter_id, i);
++                    }
++                }
++            } else {
++                power = sum_sq(channel_resource.mix_volumes);
 +                channel_resource.prev_mix_volumes = channel_resource.mix_volumes;
 +            }
++            Spatial::ObjectBus::Get().SetGain(voice_info.node_id, std::sqrt(power));
 +        } else if (voice_info.mix_id == UnusedMixId) {
              if (voice_info.splitter_id != UnusedSplitterId) {
                  auto i{channel};
@@ -205,3 +240,39 @@ index aba53e9..95d25be 100644
  }
  
  ENUM(AudioMode, Mono, Stereo, Surround);
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+index 8b3c016..44a5c5f 100644
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -379,6 +379,8 @@ add_library(core STATIC
+     hle/kernel/svc/svc_thread.cpp
+     hle/kernel/svc/svc_thread_profiler.cpp
+     hle/kernel/svc/svc_tick.cpp
++    hle/kernel/svc/svc_totk_spatial.cpp
++    hle/kernel/svc/svc_totk_spatial.h
+     hle/kernel/svc/svc_transfer_memory.cpp
+     hle/kernel/svc_common.h
+     hle/kernel/svc_results.h
+diff --git a/src/core/hle/kernel/svc.cpp b/src/core/hle/kernel/svc.cpp
+index c7141fd..9460d7e 100644
+--- a/src/core/hle/kernel/svc.cpp
++++ b/src/core/hle/kernel/svc.cpp
+@@ -6,6 +6,7 @@
+ // This file is automatically generated using svc_generator.py.
+ // DO NOT MODIFY IT MANUALLY
+ 
++#include "core/hle/kernel/svc/svc_totk_spatial.h"
+ #include <type_traits>
+ 
+ #include "core/arm/arm_interface.h"
+@@ -2497,6 +2498,10 @@ static void Call64(Core::System& system, u32 imm, std::span<uint64_t, 8> args) {
+     }
+ }
+ void Call(Core::System& system, u32 imm) {
++    if (IsTotkSpatialSvc(imm)) {
++        CallTotkSpatial(system, imm);
++        return;
++    }
+     auto& kernel = system.Kernel();
+     auto& process = GetCurrentProcess(kernel);
+     std::array<uint64_t, 8> args;

@@ -14,22 +14,33 @@ ObjectBus& ObjectBus::Get() {
 
 void ObjectBus::SetPlacement(u32 voice_id, const Placement& placement) {
     std::unique_lock lk{placement_mutex};
-    placements[voice_id] = placement;
+    auto& p = placements[voice_id];
+    p = placement;
+    p.updated = std::chrono::steady_clock::now();
+}
+
+void ObjectBus::SetGain(u32 voice_id, f32 gain) {
+    std::unique_lock lk{placement_mutex};
+    gains[voice_id] = gain;
 }
 
 void ObjectBus::ClearPlacement(u32 voice_id) {
     std::unique_lock lk{placement_mutex};
     placements.erase(voice_id);
+    gains.erase(voice_id);
 }
 
 void ObjectBus::ClearAllPlacements() {
     std::unique_lock lk{placement_mutex};
     placements.clear();
+    gains.clear();
 }
 
 bool ObjectBus::IsPlaced(u32 voice_id) const {
     std::shared_lock lk{placement_mutex};
-    return placements.contains(voice_id);
+    const auto it = placements.find(voice_id);
+    return it != placements.end() &&
+           std::chrono::steady_clock::now() - it->second.updated < PlacementTimeout;
 }
 
 void ObjectBus::Write(u32 voice_id, std::span<const s32> mix_samples) {
@@ -37,10 +48,13 @@ void ObjectBus::Write(u32 voice_id, std::span<const s32> mix_samples) {
     {
         std::shared_lock lk{placement_mutex};
         const auto it = placements.find(voice_id);
-        if (it == placements.end()) {
+        if (it == placements.end() ||
+            std::chrono::steady_clock::now() - it->second.updated >= PlacementTimeout) {
             return;
         }
         placement = it->second;
+        const auto g = gains.find(voice_id);
+        placement.volume = g != gains.end() ? g->second : 1.0f;
     }
     Entry entry{
         .key = (static_cast<u64>(placement.serial) << 32) | voice_id,

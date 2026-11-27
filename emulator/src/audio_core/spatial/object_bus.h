@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <deque>
 #include <mutex>
 #include <shared_mutex>
@@ -22,6 +23,8 @@ struct Placement {
     /// Bumped by the plugin each time the voice slot starts a new sound, so a reused
     /// renderer voice id never inherits another sound's object.
     u32 serial{};
+    /// Last time the game refreshed this placement; stale placements are ignored.
+    std::chrono::steady_clock::time_point updated{};
 };
 
 /// Carries dry, unpanned voice audio from the audio renderer to the spatial sink.
@@ -40,6 +43,12 @@ public:
     void ClearPlacement(u32 voice_id);
     void ClearAllPlacements();
     bool IsPlaced(u32 voice_id) const;
+    /// Overall dry gain the game requested for this voice (from its mix volumes), applied as
+    /// the object's volume so TotK's distance attenuation and mix levels are preserved.
+    void SetGain(u32 voice_id, f32 gain);
+
+    /// Placements not refreshed for this long are treated as gone.
+    static constexpr std::chrono::milliseconds PlacementTimeout{300};
 
     // ---- producer (audio renderer DSP thread) ----
     void Write(u32 voice_id, std::span<const s32> mix_samples);
@@ -64,6 +73,7 @@ private:
 
     mutable std::shared_mutex placement_mutex;
     std::unordered_map<u32, Placement> placements;
+    std::unordered_map<u32, f32> gains;
 
     Packet building; // producer-thread only
 
