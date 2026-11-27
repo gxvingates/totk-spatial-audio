@@ -1,0 +1,207 @@
+﻿diff --git a/src/audio_core/CMakeLists.txt b/src/audio_core/CMakeLists.txt
+index 4d37217..7e3fc8e 100644
+--- a/src/audio_core/CMakeLists.txt
++++ b/src/audio_core/CMakeLists.txt
+@@ -240,6 +240,21 @@ if (ENABLE_CUBEB)
+     target_compile_definitions(audio_core PRIVATE HAVE_CUBEB=1)
+ endif()
+ 
++target_sources(audio_core PRIVATE
++    spatial/object_bus.cpp
++    spatial/object_bus.h)
++
++if (WIN32)
++    target_sources(audio_core PRIVATE
++        sink/spatial_sink.cpp
++        sink/spatial_sink.h
++        spatial/object_source.h
++        spatial/test_source.h)
++
++    target_link_libraries(audio_core PRIVATE ole32 avrt)
++    target_compile_definitions(audio_core PRIVATE HAVE_SPATIAL_AUDIO=1)
++endif()
++
+ target_sources(audio_core PRIVATE
+     sink/sdl3_sink.cpp
+     sink/sdl3_sink.h)
+diff --git a/src/audio_core/adsp/apps/audio_renderer/command_list_processor.cpp b/src/audio_core/adsp/apps/audio_renderer/command_list_processor.cpp
+index 9627bf2..67747bf 100644
+--- a/src/audio_core/adsp/apps/audio_renderer/command_list_processor.cpp
++++ b/src/audio_core/adsp/apps/audio_renderer/command_list_processor.cpp
+@@ -4,6 +4,7 @@
+ // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "audio_core/spatial/object_bus.h"
+ #include <string>
+ 
+ #include "audio_core/adsp/apps/audio_renderer/command_list_processor.h"
+@@ -93,6 +94,8 @@ u64 CommandListProcessor::Process(u32 session_id) {
+         commands += command.size;
+     }
+ 
++    Spatial::ObjectBus::Get().EndFrame(session_id, sample_count);
++
+     if (Settings::values.dump_audio_commands && dump != last_dump) {
+         LOG_WARNING(Service_Audio, "{}", dump);
+         last_dump = dump;
+diff --git a/src/audio_core/renderer/command/command_buffer.cpp b/src/audio_core/renderer/command/command_buffer.cpp
+index ca6a236..e139fb2 100644
+--- a/src/audio_core/renderer/command/command_buffer.cpp
++++ b/src/audio_core/renderer/command/command_buffer.cpp
+@@ -18,6 +18,7 @@
+ #include "audio_core/renderer/sink/sink_info_base.h"
+ #include "audio_core/renderer/voice/voice_info.h"
+ #include "audio_core/renderer/voice/voice_state.h"
++#include "audio_core/spatial/object_bus.h"
+ 
+ namespace AudioCore::Renderer {
+ 
+@@ -230,6 +231,10 @@ void CommandBuffer::GenerateVolumeRampCommand(const s32 node_id, VoiceInfo& voic
+     cmd.prev_volume = voice_info.prev_volume;
+     cmd.volume = voice_info.volume;
+     cmd.precision = precision;
++    cmd.spatial_voice_id =
++        voice_info.channel_count == 1 && Spatial::ObjectBus::Get().IsPlaced(voice_info.id)
++            ? voice_info.id
++            : InvalidSpatialVoice;
+ 
+     GenerateEnd<VolumeRampCommand>(cmd);
+ }
+diff --git a/src/audio_core/renderer/command/command_generator.cpp b/src/audio_core/renderer/command/command_generator.cpp
+index 44f2665..eee7780 100644
+--- a/src/audio_core/renderer/command/command_generator.cpp
++++ b/src/audio_core/renderer/command/command_generator.cpp
+@@ -17,6 +17,7 @@
+ #include "audio_core/renderer/effect/light_limiter.h"
+ #include "audio_core/renderer/mix/mix_context.h"
+ #include "audio_core/renderer/performance/detail_aspect.h"
++#include "audio_core/spatial/object_bus.h"
+ #include "audio_core/renderer/performance/entry_aspect.h"
+ #include "audio_core/renderer/sink/device_sink_info.h"
+ #include "audio_core/renderer/sink/sink_context.h"
+@@ -234,7 +235,14 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
+ 
+         voice_info.prev_volume = voice_info.volume;
+ 
+-        if (voice_info.mix_id == UnusedMixId) {
++        // The spatial sink renders this voice as an audio object from its tapped dry signal, so
++        // the game's channel panning is skipped. TODO: keep sends to effect submixes (reverb)
++        // once TotK's mix graph is mapped.
++        if (voice_info.channel_count == 1 && Spatial::ObjectBus::Get().IsPlaced(voice_info.id)) {
++            if (voice_info.mix_id != UnusedMixId) {
++                channel_resource.prev_mix_volumes = channel_resource.mix_volumes;
++            }
++        } else if (voice_info.mix_id == UnusedMixId) {
+             if (voice_info.splitter_id != UnusedSplitterId) {
+                 auto i{channel};
+                 auto destination{splitter_context.GetDestinationData(voice_info.splitter_id, i)};
+diff --git a/src/audio_core/renderer/command/mix/volume_ramp.cpp b/src/audio_core/renderer/command/mix/volume_ramp.cpp
+index 6a585cc..6527682 100644
+--- a/src/audio_core/renderer/command/mix/volume_ramp.cpp
++++ b/src/audio_core/renderer/command/mix/volume_ramp.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "audio_core/adsp/apps/audio_renderer/command_list_processor.h"
+ #include "audio_core/renderer/command/mix/volume_ramp.h"
++#include "audio_core/spatial/object_bus.h"
+ #include "common/fixed_point.h"
+ 
+ namespace AudioCore::Renderer {
+@@ -63,6 +64,9 @@ void VolumeRampCommand::Process(const AudioRenderer::CommandListProcessor& proce
+     // If input and output buffers are the same, and the volume is 1.0f, and there's no ramping,
+     // this won't do anything, so just skip.
+     if (input_index == output_index && prev_volume == 1.0f && ramp == 0.0f) {
++        if (spatial_voice_id != InvalidSpatialVoice) {
++            Spatial::ObjectBus::Get().Write(spatial_voice_id, output);
++        }
+         return;
+     }
+ 
+@@ -79,6 +83,10 @@ void VolumeRampCommand::Process(const AudioRenderer::CommandListProcessor& proce
+         LOG_ERROR(Service_Audio, "Invalid precision {}", precision);
+         break;
+     }
++
++    if (spatial_voice_id != InvalidSpatialVoice) {
++        Spatial::ObjectBus::Get().Write(spatial_voice_id, output);
++    }
+ }
+ 
+ bool VolumeRampCommand::Verify(const AudioRenderer::CommandListProcessor& processor) {
+diff --git a/src/audio_core/renderer/command/mix/volume_ramp.h b/src/audio_core/renderer/command/mix/volume_ramp.h
+index d9794fb..a4b1d1d 100644
+--- a/src/audio_core/renderer/command/mix/volume_ramp.h
++++ b/src/audio_core/renderer/command/mix/volume_ramp.h
+@@ -52,6 +52,10 @@ struct VolumeRampCommand : ICommand {
+     f32 prev_volume;
+     /// Current mix volume applied to the input
+     f32 volume;
++    /// Renderer voice id whose dry output is tapped for the spatial sink, or InvalidSpatialVoice
++    u32 spatial_voice_id;
+ };
+ 
++constexpr u32 InvalidSpatialVoice = 0xFFFFFFFFu;
++
+ } // namespace AudioCore::Renderer
+diff --git a/src/audio_core/sink/sink_details.cpp b/src/audio_core/sink/sink_details.cpp
+index 184d4e5..0c29131 100644
+--- a/src/audio_core/sink/sink_details.cpp
++++ b/src/audio_core/sink/sink_details.cpp
+@@ -18,6 +18,9 @@
+ #include "audio_core/sink/sdl3_sink.h"
+ #endif
+ #include "audio_core/sink/null_sink.h"
++#ifdef HAVE_SPATIAL_AUDIO
++#include "audio_core/sink/spatial_sink.h"
++#endif
+ #include "common/logging.h"
+ #include "common/settings_enums.h"
+ 
+@@ -62,6 +65,16 @@ constexpr SinkDetails sink_details[] = {
+         &ListSDLSinkDevices,
+         &GetSDLLatency,
+     },
++#endif
++#ifdef HAVE_SPATIAL_AUDIO
++    SinkDetails{
++        Settings::AudioEngine::Spatial,
++        [](std::string_view device_id) -> std::unique_ptr<Sink> {
++            return std::make_unique<SpatialSink>(device_id);
++        },
++        &ListSpatialSinkDevices,
++        &GetSpatialLatency,
++    },
+ #endif
+     SinkDetails{
+         Settings::AudioEngine::Null,
+diff --git a/src/common/settings_enums.h b/src/common/settings_enums.h
+index aba53e9..95d25be 100644
+--- a/src/common/settings_enums.h
++++ b/src/common/settings_enums.h
+@@ -92,7 +92,7 @@ struct EnumMetadata {
+ // AudioEngine must be specified discretely due to having existing but slightly different
+ // canonicalizations
+ // TODO (lat9nq): Remove explicit definition of AudioEngine/sink_id
+-enum class AudioEngine : u32 { Auto, Cubeb, Sdl3, Null, };
++enum class AudioEngine : u32 { Auto, Cubeb, Sdl3, Null, Spatial, };
+ template<>
+ inline std::vector<std::pair<std::string_view, AudioEngine>> EnumMetadata<AudioEngine>::Canonicalizations() {
+     return {
+@@ -100,6 +100,7 @@ inline std::vector<std::pair<std::string_view, AudioEngine>> EnumMetadata<AudioE
+         {"cubeb", AudioEngine::Cubeb},
+         {"sdl3", AudioEngine::Sdl3},
+         {"null", AudioEngine::Null},
++        {"spatial", AudioEngine::Spatial},
+     };
+ }
+ /// @brief This is just a sufficiently large number that is more than the number of other enums declared here
+@@ -113,7 +114,7 @@ inline AudioEngine EnumMetadata<AudioEngine>::GetFirst() {
+ }
+ template<>
+ inline AudioEngine EnumMetadata<AudioEngine>::GetLast() {
+-    return AudioEngine::Null;
++    return AudioEngine::Spatial;
+ }
+ 
+ ENUM(AudioMode, Mono, Stereo, Surround);

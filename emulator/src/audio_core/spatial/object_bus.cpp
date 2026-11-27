@@ -1,0 +1,123 @@
+// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "audio_core/spatial/object_bus.h"
+
+#include <algorithm>
+
+namespace AudioCore::Spatial {
+
+ObjectBus& ObjectBus::Get() {
+    static ObjectBus instance;
+    return instance;
+}
+
+void ObjectBus::SetPlacement(u32 voice_id, const Placement& placement) {
+    std::unique_lock lk{placement_mutex};
+    placements[voice_id] = placement;
+}
+
+void ObjectBus::ClearPlacement(u32 voice_id) {
+    std::unique_lock lk{placement_mutex};
+    placements.erase(voice_id);
+}
+
+void ObjectBus::ClearAllPlacements() {
+    std::unique_lock lk{placement_mutex};
+    placements.clear();
+}
+
+bool ObjectBus::IsPlaced(u32 voice_id) const {
+    std::shared_lock lk{placement_mutex};
+    return placements.contains(voice_id);
+}
+
+void ObjectBus::Write(u32 voice_id, std::span<const s32> mix_samples) {
+    Placement placement;
+    {
+        std::shared_lock lk{placement_mutex};
+        const auto it = placements.find(voice_id);
+        if (it == placements.end()) {
+            return;
+        }
+        placement = it->second;
+    }
+    Entry entry{
+        .key = (static_cast<u64>(placement.serial) << 32) | voice_id,
+        .placement = placement,
+        .samples = std::vector<f32>(mix_samples.size()),
+    };
+    for (std::size_t i = 0; i < mix_samples.size(); ++i) {
+        entry.samples[i] = static_cast<f32>(mix_samples[i]) * (1.0f / 32768.0f);
+    }
+    building.entries.push_back(std::move(entry));
+}
+
+void ObjectBus::EndFrame(u32 session_id, u32 sample_count) {
+    // Only the first renderer session feeds the sink's object stream.
+    if (session_id != 0) {
+        building = {};
+        return;
+    }
+    // Frames with no tagged voices still advance the timeline.
+    building.frames = sample_count;
+    {
+        std::scoped_lock lk{queue_mutex};
+        if (queue.size() >= MaxQueuedPackets) {
+            queue.pop_front();
+            head_offset = 0;
+        }
+        queue.push_back(std::move(building));
+    }
+    building = {};
+}
+
+void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
+                       const std::function<void(const ObjectBlock&)>& emit) {
+    for (auto& [key, buf] : scratch) {
+        buf.clear();
+    }
+    scratch_placement.clear();
+
+    u32 written = 0;
+    {
+        std::scoped_lock lk{queue_mutex};
+        while (written < frames && !queue.empty()) {
+            Packet& p = queue.front();
+            const u32 take = std::min(frames - written, p.frames - head_offset);
+            for (const Entry& e : p.entries) {
+                auto& buf = scratch[e.key];
+                if (buf.size() != frames) {
+                    buf.assign(frames, 0.0f);
+                }
+                const u32 avail = static_cast<u32>(e.samples.size());
+                for (u32 n = 0; n < take; ++n) {
+                    const u32 src = head_offset + n;
+                    buf[written + n] = src < avail ? e.samples[src] : 0.0f;
+                }
+                scratch_placement[e.key] = e.placement; // latest position in the pass
+            }
+            written += take;
+            head_offset += take;
+            if (head_offset >= p.frames) {
+                queue.pop_front();
+                head_offset = 0;
+            }
+        }
+    }
+
+    for (const auto& [key, placement] : scratch_placement) {
+        emit(ObjectBlock{
+            .key = key,
+            .position = placement.position,
+            .volume = placement.volume,
+            .priority = placement.priority,
+            .samples = scratch[key],
+        });
+    }
+
+    // Drop buffers of sounds that ended so the map doesn't grow without bound.
+    std::erase_if(scratch, [this](const auto& kv) { return !scratch_placement.contains(kv.first); });
+}
+
+} // namespace AudioCore::Spatial

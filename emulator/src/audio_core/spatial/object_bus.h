@@ -1,0 +1,78 @@
+// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <deque>
+#include <mutex>
+#include <shared_mutex>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+#include "audio_core/spatial/object_source.h"
+
+namespace AudioCore::Spatial {
+
+/// Where the game wants a voice placed, as reported by the in-game plugin.
+struct Placement {
+    Position position{};
+    f32 volume{1.0f};
+    f32 priority{0.0f};
+    /// Bumped by the plugin each time the voice slot starts a new sound, so a reused
+    /// renderer voice id never inherits another sound's object.
+    u32 serial{};
+};
+
+/// Carries dry, unpanned voice audio from the audio renderer to the spatial sink.
+///
+/// - Placement: written by the `spatial:u` service (game thread), read by the command generator
+///   and the renderer.
+/// - Audio: every renderer frame, tagged voices write their post-volume mono buffer
+///   (Write), and EndFrame pushes one packet. The sink pops packets in order with the
+///   same cadence as the bed, so objects stay sample-aligned with the channel mix.
+class ObjectBus final : public ObjectSource {
+public:
+    static ObjectBus& Get();
+
+    // ---- placement (spatial:u service) ----
+    void SetPlacement(u32 voice_id, const Placement& placement);
+    void ClearPlacement(u32 voice_id);
+    void ClearAllPlacements();
+    bool IsPlaced(u32 voice_id) const;
+
+    // ---- producer (audio renderer DSP thread) ----
+    void Write(u32 voice_id, std::span<const s32> mix_samples);
+    void EndFrame(u32 session_id, u32 sample_count);
+
+    // ---- consumer (spatial sink render thread) ----
+    void Render(u32 frames, u32 sample_rate,
+                const std::function<void(const ObjectBlock&)>& emit) override;
+
+private:
+    struct Entry {
+        u64 key;
+        Placement placement;
+        std::vector<f32> samples;
+    };
+    struct Packet {
+        std::vector<Entry> entries;
+        u32 frames{};
+    };
+
+    static constexpr std::size_t MaxQueuedPackets = 64;
+
+    mutable std::shared_mutex placement_mutex;
+    std::unordered_map<u32, Placement> placements;
+
+    Packet building; // producer-thread only
+
+    std::mutex queue_mutex;
+    std::deque<Packet> queue;
+    u32 head_offset{}; // frames of queue.front() already consumed
+
+    std::unordered_map<u64, std::vector<f32>> scratch; // consumer-thread only
+    std::unordered_map<u64, Placement> scratch_placement;
+};
+
+} // namespace AudioCore::Spatial

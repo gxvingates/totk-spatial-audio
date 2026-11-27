@@ -1,0 +1,45 @@
+// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <array>
+#include <functional>
+#include <span>
+
+#include "common/common_types.h"
+
+namespace AudioCore::Spatial {
+
+/// Listener-relative position in meters, in Windows Spatial Audio axes:
+/// +x right, +y up, -z forward.
+using Position = std::array<f32, 3>;
+
+/// One block of mono audio for a positional object, rendered for the current
+/// spatial-audio pass.
+struct ObjectBlock {
+    /// Stable id for the lifetime of the sound (e.g. renderer voice id + generation).
+    u64 key;
+    Position position;
+    /// Linear gain applied by the endpoint renderer (0..1).
+    f32 volume;
+    /// Higher wins when the endpoint has fewer dynamic objects than active sounds.
+    f32 priority;
+    /// Exactly `frames` mono float samples, valid until the visitor returns.
+    std::span<const f32> samples;
+};
+
+/// Supplies positional audio to the spatial sink. Called on the sink's render
+/// thread once per pass, with the same frame count the static bed is pulled with,
+/// so objects and bed stay sample-aligned.
+class ObjectSource {
+public:
+    virtual ~ObjectSource() = default;
+
+    /// Produce `frames` samples for every active object and pass each block to `emit`.
+    /// Objects not emitted in a pass are treated as ended.
+    virtual void Render(u32 frames, u32 sample_rate,
+                        const std::function<void(const ObjectBlock&)>& emit) = 0;
+};
+
+} // namespace AudioCore::Spatial

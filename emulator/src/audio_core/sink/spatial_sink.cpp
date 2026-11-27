@@ -1,0 +1,632 @@
+// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "audio_core/sink/spatial_sink.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <numbers>
+#include <thread>
+#include <unordered_map>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <avrt.h>
+#include <mmdeviceapi.h>
+#include <spatialaudioclient.h>
+// Defines PKEY_Device_FriendlyName in this translation unit.
+#include <initguid.h>
+#include <propkeydef.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <wrl/client.h>
+
+#include "audio_core/sink/sink_stream.h"
+#include "audio_core/spatial/object_bus.h"
+#include "audio_core/spatial/object_source.h"
+#include "audio_core/spatial/test_source.h"
+#include "common/logging.h"
+
+namespace AudioCore::Sink {
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+constexpr u32 SampleRate = 48000;
+constexpr u32 BedChannels = 6; // Switch layout: FL FR C LFE BL BR
+
+std::atomic<Spatial::ObjectSource*> g_object_source{nullptr};
+
+std::string Narrow(const wchar_t* w) {
+    if (!w) {
+        return {};
+    }
+    const int len = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    std::string s(len > 0 ? len - 1 : 0, '\0');
+    if (len > 1) {
+        WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), len, nullptr, nullptr);
+    }
+    return s;
+}
+
+std::string FriendlyName(IMMDevice* device) {
+    ComPtr<IPropertyStore> props;
+    if (FAILED(device->OpenPropertyStore(STGM_READ, &props))) {
+        return {};
+    }
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    std::string name;
+    if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &pv)) && pv.vt == VT_LPWSTR) {
+        name = Narrow(pv.pwszVal);
+    }
+    PropVariantClear(&pv);
+    return name;
+}
+
+bool SupportsObjects(IMMDevice* device) {
+    ComPtr<ISpatialAudioClient> client;
+    if (FAILED(device->Activate(__uuidof(ISpatialAudioClient), CLSCTX_INPROC_SERVER, nullptr,
+                                reinterpret_cast<void**>(client.GetAddressOf())))) {
+        return false;
+    }
+    return client->IsSpatialAudioStreamAvailable(__uuidof(ISpatialAudioObjectRenderStream),
+                                                 nullptr) == S_OK;
+}
+
+ComPtr<IMMDevice> FindDevice(std::string_view wanted) {
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                IID_PPV_ARGS(&enumerator)))) {
+        return nullptr;
+    }
+    ComPtr<IMMDevice> device;
+    if (!wanted.empty() && wanted != auto_device_name) {
+        ComPtr<IMMDeviceCollection> devices;
+        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices))) {
+            UINT count = 0;
+            devices->GetCount(&count);
+            for (UINT i = 0; i < count; ++i) {
+                ComPtr<IMMDevice> d;
+                if (SUCCEEDED(devices->Item(i, &d)) && FriendlyName(d.Get()) == wanted) {
+                    return d;
+                }
+            }
+        }
+        LOG_WARNING(Audio_Sink, "Spatial: device '{}' not found, using default", wanted);
+    }
+    enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+    return device;
+}
+
+/// Speaker directions for the 7.1.4 static layout, used only to pan dynamic objects that the
+/// endpoint has no free object slots for. Azimuth degrees (positive = right), elevation degrees.
+struct StaticSpeaker {
+    AudioObjectType type;
+    f32 azimuth;
+    f32 elevation;
+};
+constexpr std::array<StaticSpeaker, 11> OverflowSpeakers{{
+    {AudioObjectType_FrontLeft, -30.0f, 0.0f},
+    {AudioObjectType_FrontRight, 30.0f, 0.0f},
+    {AudioObjectType_FrontCenter, 0.0f, 0.0f},
+    {AudioObjectType_SideLeft, -90.0f, 0.0f},
+    {AudioObjectType_SideRight, 90.0f, 0.0f},
+    {AudioObjectType_BackLeft, -150.0f, 0.0f},
+    {AudioObjectType_BackRight, 150.0f, 0.0f},
+    {AudioObjectType_TopFrontLeft, -45.0f, 45.0f},
+    {AudioObjectType_TopFrontRight, 45.0f, 45.0f},
+    {AudioObjectType_TopBackLeft, -135.0f, 45.0f},
+    {AudioObjectType_TopBackRight, 135.0f, 45.0f},
+}};
+
+/// Switch bed channel -> static object. The Switch's 5.1 surrounds are ITU 5.1 surrounds, which
+/// sit on the side pair in a 7.1.4 layout. Mapping 1:1 with no spreading.
+constexpr std::array<AudioObjectType, BedChannels> BedMap{
+    AudioObjectType_FrontLeft,   AudioObjectType_FrontRight, AudioObjectType_FrontCenter,
+    AudioObjectType_LowFrequency, AudioObjectType_SideLeft,  AudioObjectType_SideRight,
+};
+
+constexpr AudioObjectType StaticMask = static_cast<AudioObjectType>(
+    AudioObjectType_FrontLeft | AudioObjectType_FrontRight | AudioObjectType_FrontCenter |
+    AudioObjectType_LowFrequency | AudioObjectType_SideLeft | AudioObjectType_SideRight |
+    AudioObjectType_BackLeft | AudioObjectType_BackRight | AudioObjectType_TopFrontLeft |
+    AudioObjectType_TopFrontRight | AudioObjectType_TopBackLeft | AudioObjectType_TopBackRight);
+
+std::array<f32, 3> SpeakerVector(const StaticSpeaker& s) {
+    constexpr f32 deg = std::numbers::pi_v<f32> / 180.0f;
+    const f32 az = s.azimuth * deg;
+    const f32 el = s.elevation * deg;
+    return {std::sin(az) * std::cos(el), std::sin(el), -std::cos(az) * std::cos(el)};
+}
+
+class SpatialSinkStream final : public SinkStream {
+public:
+    SpatialSinkStream(Host& host, StreamType type_, u32 system_channels_, ComPtr<IMMDevice> device_,
+                      bool owns_objects_, std::string name_)
+        : SinkStream{host, type_}, device{std::move(device_)}, owns_objects{owns_objects_} {
+        name = std::move(name_);
+        system_channels = system_channels_;
+        device_channels = BedChannels;
+        for (std::size_t i = 0; i < OverflowSpeakers.size(); ++i) {
+            speaker_vectors[i] = SpeakerVector(OverflowSpeakers[i]);
+        }
+        if (owns_objects && std::getenv("EDEN_SPATIAL_TEST") != nullptr) {
+            test_source = std::make_unique<Spatial::TestObjectSource>();
+            LOG_INFO(Audio_Sink, "Spatial: EDEN_SPATIAL_TEST set, playing test objects");
+        }
+        worker = std::jthread([this](std::stop_token st) { RenderThread(st); });
+    }
+
+    ~SpatialSinkStream() override {
+        Finalize();
+    }
+
+    void Finalize() override {
+        if (worker.joinable()) {
+            worker.request_stop();
+            if (event) {
+                SetEvent(event);
+            }
+            worker.join();
+        }
+        if (event) {
+            CloseHandle(event);
+            event = nullptr;
+        }
+    }
+
+    void Start(bool resume) override {
+        if (!paused) {
+            return;
+        }
+        paused = false;
+    }
+
+    void Stop() override {
+        if (paused) {
+            return;
+        }
+        SignalPause();
+    }
+
+private:
+    bool Activate() {
+        statics = {};
+        overflow_statics = {};
+        objects.clear();
+        stream.Reset();
+        client.Reset();
+
+        if (FAILED(device->Activate(__uuidof(ISpatialAudioClient), CLSCTX_INPROC_SERVER, nullptr,
+                                    reinterpret_cast<void**>(client.GetAddressOf())))) {
+            LOG_ERROR(Audio_Sink, "Spatial: ISpatialAudioClient unavailable on this endpoint");
+            return false;
+        }
+        if (client->IsSpatialAudioStreamAvailable(__uuidof(ISpatialAudioObjectRenderStream),
+                                                  nullptr) != S_OK) {
+            LOG_ERROR(Audio_Sink, "Spatial: no spatial format enabled on '{}'. Enable Dolby "
+                                  "Atmos / DTS:X / Windows Sonic for this device.",
+                      FriendlyName(device.Get()));
+            return false;
+        }
+
+        format = {};
+        format.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+        format.nChannels = 1;
+        format.nSamplesPerSec = SampleRate;
+        format.wBitsPerSample = 32;
+        format.nBlockAlign = 4;
+        format.nAvgBytesPerSec = SampleRate * 4;
+        if (FAILED(client->IsAudioObjectFormatSupported(&format))) {
+            LOG_ERROR(Audio_Sink, "Spatial: endpoint does not accept 48 kHz float objects");
+            return false;
+        }
+
+        UINT32 max_dynamic = 0;
+        client->GetMaxDynamicObjectCount(&max_dynamic);
+        AudioObjectType native_mask{};
+        client->GetNativeStaticObjectTypeMask(&native_mask);
+
+        SpatialAudioObjectRenderStreamActivationParams params{};
+        params.ObjectFormat = &format;
+        params.StaticObjectTypeMask = StaticMask;
+        params.MinDynamicObjectCount = 0;
+        params.MaxDynamicObjectCount = owns_objects ? max_dynamic : 0;
+        params.Category = AudioCategory_GameEffects;
+        params.EventHandle = event;
+        params.NotifyObject = nullptr;
+
+        PROPVARIANT pv;
+        PropVariantInit(&pv);
+        pv.vt = VT_BLOB;
+        pv.blob.cbSize = sizeof(params);
+        pv.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
+        const HRESULT hr = client->ActivateSpatialAudioStream(
+            &pv, __uuidof(ISpatialAudioObjectRenderStream),
+            reinterpret_cast<void**>(stream.GetAddressOf()));
+        if (FAILED(hr)) {
+            LOG_ERROR(Audio_Sink, "Spatial: ActivateSpatialAudioStream failed 0x{:08X}",
+                      static_cast<u32>(hr));
+            return false;
+        }
+
+        for (std::size_t c = 0; c < BedChannels; ++c) {
+            stream->ActivateSpatialAudioObject(BedMap[c], &statics[c]);
+        }
+        if (owns_objects) {
+            for (std::size_t i = 0; i < OverflowSpeakers.size(); ++i) {
+                // Bed and overflow share front/side objects; only the rest are new.
+                const auto it = std::find(BedMap.begin(), BedMap.end(), OverflowSpeakers[i].type);
+                if (it == BedMap.end()) {
+                    stream->ActivateSpatialAudioObject(OverflowSpeakers[i].type,
+                                                       &overflow_statics[i]);
+                }
+            }
+        }
+
+        if (FAILED(stream->Start())) {
+            LOG_ERROR(Audio_Sink, "Spatial: stream Start failed");
+            return false;
+        }
+        LOG_INFO(Audio_Sink,
+                 "Spatial: '{}' active, stream '{}', max dynamic objects {}, native static mask "
+                 "0x{:X}",
+                 FriendlyName(device.Get()), name, params.MaxDynamicObjectCount,
+                 static_cast<u32>(native_mask));
+        return true;
+    }
+
+    void RenderThread(std::stop_token st) {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        DWORD task_index = 0;
+        HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_index);
+        event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+        bool active = false;
+        while (!st.stop_requested()) {
+            if (!active) {
+                active = Activate();
+                if (!active) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                    continue;
+                }
+            }
+            if (WaitForSingleObject(event, 100) != WAIT_OBJECT_0) {
+                continue;
+            }
+            if (st.stop_requested()) {
+                break;
+            }
+
+            UINT32 dynamic_available = 0;
+            UINT32 frames = 0;
+            HRESULT hr = stream->BeginUpdatingAudioObjects(&dynamic_available, &frames);
+            if (FAILED(hr)) {
+                // SPTLAUDCLNT_E_RESOURCES_INVALIDATED etc: endpoint or format changed.
+                LOG_WARNING(Audio_Sink, "Spatial: stream invalidated (0x{:08X}), reopening",
+                            static_cast<u32>(hr));
+                active = false;
+                continue;
+            }
+
+            RenderBed(frames);
+            if (owns_objects) {
+                RenderObjects(frames, dynamic_available);
+            }
+            stream->EndUpdatingAudioObjects();
+        }
+
+        if (stream) {
+            stream->Stop();
+        }
+        objects.clear();
+        statics = {};
+        overflow_statics = {};
+        stream.Reset();
+        client.Reset();
+        if (mmcss) {
+            AvRevertMmThreadCharacteristics(mmcss);
+        }
+        CoUninitialize();
+    }
+
+    void RenderBed(u32 frames) {
+        bed_buffers = {};
+        bed.assign(static_cast<std::size_t>(frames) * BedChannels, 0);
+        if (!paused) {
+            ProcessAudioOutAndRender(bed, frames);
+        }
+        for (std::size_t c = 0; c < BedChannels; ++c) {
+            f32* out = GetObjectBuffer(statics[c].Get(), frames);
+            if (!out) {
+                continue;
+            }
+            for (u32 n = 0; n < frames; ++n) {
+                out[n] = static_cast<f32>(bed[n * BedChannels + c]) * (1.0f / 32768.0f);
+            }
+        }
+        // Overflow-only statics (backs, heights) must still be serviced every pass.
+        overflow_mix.assign(OverflowSpeakers.size() * frames, 0.0f);
+    }
+
+    struct Pending {
+        u64 key;
+        Spatial::Position position;
+        f32 volume;
+        f32 priority;
+        std::vector<f32> samples;
+    };
+
+    void RenderObjects(u32 frames, u32 dynamic_available) {
+        Spatial::ObjectSource* source = test_source ? test_source.get() : g_object_source.load();
+        if (!source) {
+            source = &Spatial::ObjectBus::Get();
+        }
+        pending.clear();
+        if (source && !paused) {
+            source->Render(frames, SampleRate, [&](const Spatial::ObjectBlock& b) {
+                if (b.samples.size() < frames) {
+                    return;
+                }
+                pending.push_back(Pending{b.key, b.position, b.volume, b.priority,
+                                          {b.samples.begin(), b.samples.begin() + frames}});
+            });
+        }
+
+        // Keep already-placed objects stable: they win ties against newcomers.
+        std::stable_sort(pending.begin(), pending.end(), [&](const Pending& a, const Pending& b) {
+            const f32 pa = a.priority + (objects.contains(a.key) ? 0.25f : 0.0f);
+            const f32 pb = b.priority + (objects.contains(b.key) ? 0.25f : 0.0f);
+            return pa > pb;
+        });
+
+        for (auto& [key, obj] : objects) {
+            obj.seen = false;
+        }
+
+        for (const auto& p : pending) {
+            auto it = objects.find(p.key);
+            if (it == objects.end() && dynamic_available > 0) {
+                ComPtr<ISpatialAudioObject> obj;
+                if (SUCCEEDED(stream->ActivateSpatialAudioObject(AudioObjectType_Dynamic, &obj))) {
+                    --dynamic_available;
+                    it = objects.emplace(p.key, ActiveObject{std::move(obj), false}).first;
+                }
+            }
+            if (it == objects.end()) {
+                PanToStatics(p, frames);
+                continue;
+            }
+            it->second.seen = true;
+            ISpatialAudioObject* obj = it->second.object.Get();
+            obj->SetPosition(p.position[0], p.position[1], p.position[2]);
+            obj->SetVolume(std::clamp(p.volume, 0.0f, 1.0f));
+            if (f32* out = GetObjectBuffer(obj, frames)) {
+                std::copy_n(p.samples.data(), frames, out);
+            }
+        }
+
+        // End objects whose sound stopped this pass.
+        for (auto it = objects.begin(); it != objects.end();) {
+            if (!it->second.seen) {
+                if (f32* out = GetObjectBuffer(it->second.object.Get(), frames)) {
+                    std::fill_n(out, frames, 0.0f);
+                }
+                it->second.object->SetEndOfStream(0);
+                it = objects.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        FlushOverflow(frames);
+    }
+
+    /// Fallback when the endpoint has no free dynamic object: pan by real direction (including
+    /// elevation) across the 7.1.4 statics with a power-normalised cosine panner.
+    void PanToStatics(const Pending& p, u32 frames) {
+        const f32 len = std::sqrt(p.position[0] * p.position[0] + p.position[1] * p.position[1] +
+                                  p.position[2] * p.position[2]);
+        const std::array<f32, 3> dir =
+            len > 1e-4f ? std::array<f32, 3>{p.position[0] / len, p.position[1] / len,
+                                             p.position[2] / len}
+                        : std::array<f32, 3>{0.0f, 0.0f, -1.0f};
+        std::array<f32, OverflowSpeakers.size()> gains{};
+        f32 power = 0.0f;
+        for (std::size_t i = 0; i < gains.size(); ++i) {
+            const auto& v = speaker_vectors[i];
+            const f32 d = std::max(0.0f, dir[0] * v[0] + dir[1] * v[1] + dir[2] * v[2]);
+            gains[i] = d * d * d;
+            power += gains[i] * gains[i];
+        }
+        if (power <= 0.0f) {
+            return;
+        }
+        const f32 norm = std::clamp(p.volume, 0.0f, 1.0f) / std::sqrt(power);
+        for (std::size_t i = 0; i < gains.size(); ++i) {
+            const f32 g = gains[i] * norm;
+            if (g < 1e-4f) {
+                continue;
+            }
+            f32* mix = &overflow_mix[i * frames];
+            for (u32 n = 0; n < frames; ++n) {
+                mix[n] += g * p.samples[n];
+            }
+        }
+    }
+
+    void FlushOverflow(u32 frames) {
+        for (std::size_t i = 0; i < OverflowSpeakers.size(); ++i) {
+            const f32* mix = &overflow_mix[i * frames];
+            ISpatialAudioObject* target = overflow_statics[i].Get();
+            if (!target) {
+                // Shares the bed object; add on top of the bed written this pass.
+                const auto it =
+                    std::find(BedMap.begin(), BedMap.end(), OverflowSpeakers[i].type);
+                if (it == BedMap.end()) {
+                    continue;
+                }
+                f32* out = bed_buffers[static_cast<std::size_t>(it - BedMap.begin())];
+                if (out) {
+                    for (u32 n = 0; n < frames; ++n) {
+                        out[n] += mix[n];
+                    }
+                }
+                continue;
+            }
+            if (f32* out = GetObjectBuffer(target, frames)) {
+                std::copy_n(mix, frames, out);
+            }
+        }
+    }
+
+    f32* GetObjectBuffer(ISpatialAudioObject* obj, u32 frames) {
+        if (!obj) {
+            return nullptr;
+        }
+        BYTE* buffer = nullptr;
+        UINT32 bytes = 0;
+        if (FAILED(obj->GetBuffer(&buffer, &bytes)) || bytes < frames * sizeof(f32)) {
+            return nullptr;
+        }
+        // Remember bed buffers so overflow panning can add to them.
+        for (std::size_t c = 0; c < BedChannels; ++c) {
+            if (statics[c].Get() == obj) {
+                bed_buffers[c] = reinterpret_cast<f32*>(buffer);
+            }
+        }
+        return reinterpret_cast<f32*>(buffer);
+    }
+
+    struct ActiveObject {
+        ComPtr<ISpatialAudioObject> object;
+        bool seen;
+    };
+
+    ComPtr<IMMDevice> device;
+    ComPtr<ISpatialAudioClient> client;
+    ComPtr<ISpatialAudioObjectRenderStream> stream;
+    std::array<ComPtr<ISpatialAudioObject>, BedChannels> statics;
+    std::array<ComPtr<ISpatialAudioObject>, OverflowSpeakers.size()> overflow_statics;
+    std::array<f32*, BedChannels> bed_buffers{};
+    std::array<std::array<f32, 3>, OverflowSpeakers.size()> speaker_vectors{};
+    std::unordered_map<u64, ActiveObject> objects;
+    std::vector<Pending> pending;
+    std::vector<s16> bed;
+    std::vector<f32> overflow_mix;
+    std::unique_ptr<Spatial::TestObjectSource> test_source;
+    WAVEFORMATEX format{};
+    HANDLE event{};
+    bool owns_objects;
+    std::jthread worker;
+};
+
+/// Capture streams are not handled by this backend.
+class SpatialNullStream final : public SinkStream {
+public:
+    using SinkStream::SinkStream;
+    void AppendBuffer(SinkBuffer&, std::span<s16>) override {}
+    std::vector<s16> ReleaseBuffer(u64) override {
+        return {};
+    }
+};
+
+} // namespace
+
+SpatialSink::SpatialSink(std::string_view device_id_) : device_id{device_id_} {
+    device_channels = BedChannels;
+}
+
+SpatialSink::~SpatialSink() {
+    CloseStreams();
+}
+
+SinkStream* SpatialSink::AcquireSinkStream(Host& system, u32 system_channels_,
+                                           const std::string& name, StreamType type) {
+    system_channels = system_channels_;
+    if (type == StreamType::In) {
+        auto& s = streams.emplace_back(std::make_unique<SpatialNullStream>(system, type));
+        return s.get();
+    }
+    // COM must be initialised on this thread to enumerate devices.
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    auto device = FindDevice(device_id);
+    if (SUCCEEDED(com)) {
+        CoUninitialize();
+    }
+    const bool owns = type == StreamType::Render && !objects_claimed;
+    objects_claimed |= owns;
+    auto& s = streams.emplace_back(std::make_unique<SpatialSinkStream>(
+        system, type, system_channels_, std::move(device), owns, name));
+    s->SetDeviceVolume(device_volume);
+    return s.get();
+}
+
+void SpatialSink::CloseStream(SinkStream* stream) {
+    std::erase_if(streams, [stream](const auto& s) { return s.get() == stream; });
+}
+
+void SpatialSink::CloseStreams() {
+    streams.clear();
+    objects_claimed = false;
+}
+
+f32 SpatialSink::GetDeviceVolume() const {
+    return device_volume;
+}
+
+void SpatialSink::SetDeviceVolume(f32 volume) {
+    device_volume = volume;
+    for (auto& s : streams) {
+        s->SetDeviceVolume(volume);
+    }
+}
+
+void SpatialSink::SetSystemVolume(f32 volume) {
+    for (auto& s : streams) {
+        s->SetSystemVolume(volume);
+    }
+}
+
+void SpatialSink::SetObjectSource(Spatial::ObjectSource* source) {
+    g_object_source.store(source);
+}
+
+std::vector<std::string> ListSpatialSinkDevices(bool capture) {
+    std::vector<std::string> names;
+    if (capture) {
+        return names;
+    }
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    ComPtr<IMMDeviceCollection> devices;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                   IID_PPV_ARGS(&enumerator))) &&
+        SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices))) {
+        UINT count = 0;
+        devices->GetCount(&count);
+        for (UINT i = 0; i < count; ++i) {
+            ComPtr<IMMDevice> d;
+            if (SUCCEEDED(devices->Item(i, &d)) && SupportsObjects(d.Get())) {
+                names.push_back(FriendlyName(d.Get()));
+            }
+        }
+    }
+    if (SUCCEEDED(com)) {
+        CoUninitialize();
+    }
+    return names;
+}
+
+u32 GetSpatialLatency() {
+    // Spatial render passes are 10 ms (480 frames at 48 kHz) on current Windows builds.
+    return 480;
+}
+
+} // namespace AudioCore::Sink
