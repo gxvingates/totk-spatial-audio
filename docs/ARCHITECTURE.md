@@ -156,3 +156,16 @@ functions in `main`.
 
 Next: decompile the two SetSplitterMixVolume callers, walk up to the emitter/listener position
 inputs, and confirm with a runtime trace.
+
+### Decompiled (1.0.0)
+
+- `710095a160` **applies precomputed gains.** For each channel of a sound it atomically loads
+  0x18 bytes (6 floats, the 5.1 gains) from `obj + 0x1f8`, scales them by a volume
+  (`param_1`), and writes them through `7100c1e4d8` into the voice's splitter with
+  `SetSplitterMixVolume`. **The 3D panner is the code that writes `obj + 0x1f8`.** Finding
+  that writer, and the position/listener inputs it reads, is the next step.
+- `71012707d4` is **bus routing, not panning**: it sends channel N of a submix or splitter to
+  channel N of its destination at one gain (min -128 dB).
+- Plugin hook options: (a) hook the `+0x1f8` writer to capture position before panning;
+  (b) as a fallback, intercept at `710095a160` and zero the dry gains for spatialised voices
+  (the emulator already skips their pan).
