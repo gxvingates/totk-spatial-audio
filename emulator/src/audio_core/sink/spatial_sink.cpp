@@ -185,6 +185,7 @@ public:
         if (!paused) {
             return;
         }
+        LOG_INFO(Audio_Sink, "Spatial: stream '{}' start (resume={})", name, resume);
         paused = false;
     }
 
@@ -192,6 +193,7 @@ public:
         if (paused) {
             return;
         }
+        LOG_INFO(Audio_Sink, "Spatial: stream '{}' stop", name);
         SignalPause();
     }
 
@@ -298,6 +300,7 @@ private:
                 }
             }
             if (WaitForSingleObject(event, 100) != WAIT_OBJECT_0) {
+                ++wait_timeouts;
                 continue;
             }
             if (st.stop_requested()) {
@@ -320,6 +323,17 @@ private:
                 RenderObjects(frames, dynamic_available);
             }
             stream->EndUpdatingAudioObjects();
+
+            // Heartbeat roughly every 10 s so stalls can be diagnosed from the log.
+            ++passes;
+            if (++heartbeat >= 1000) {
+                heartbeat = 0;
+                LOG_INFO(Audio_Sink,
+                         "Spatial: '{}' passes={} paused={} queued={} objects={} "
+                         "wait_timeouts={} last_frames={}",
+                         name, passes, paused.load(), GetQueueSize(), objects.size(),
+                         wait_timeouts, frames);
+            }
         }
 
         if (stream) {
@@ -523,6 +537,9 @@ private:
     std::unique_ptr<Spatial::TestObjectSource> test_source;
     WAVEFORMATEX format{};
     HANDLE event{};
+    u64 passes{};
+    u32 heartbeat{};
+    u64 wait_timeouts{};
     bool owns_objects;
     std::jthread worker;
 };
