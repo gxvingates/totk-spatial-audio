@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -17,8 +18,16 @@
 namespace AudioCore::Spatial {
 
 /// Where the game wants a voice placed, as reported by the in-game plugin.
+/// Up to this many emitter points per voice (e.g. a sound with two waterfalls).
+constexpr u32 MaxPlacementPoints = 4;
+
 struct Placement {
     Position position{};
+    /// All emitter points of the sound (position is the nearest). When count > 1 the voice is
+    /// rendered as one object per point, its power split by weights (sum of squares = 1).
+    std::array<Position, MaxPlacementPoints> points{};
+    std::array<f32, MaxPlacementPoints> weights{};
+    u32 count{0};
     f32 volume{1.0f};
     f32 priority{0.0f};
     /// Bumped by the plugin each time the voice slot starts a new sound, so a reused

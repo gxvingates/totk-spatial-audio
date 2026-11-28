@@ -152,13 +152,26 @@ void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
     }
 
     for (const auto& [key, placement] : scratch_placement) {
-        emit(ObjectBlock{
-            .key = key,
-            .position = placement.position,
-            .volume = placement.volume,
-            .priority = placement.priority,
-            .samples = scratch[key],
-        });
+        if (placement.count <= 1) {
+            emit(ObjectBlock{
+                .key = key,
+                .position = placement.position,
+                .volume = placement.volume,
+                .priority = placement.priority,
+                .samples = scratch[key],
+            });
+            continue;
+        }
+        // Multi-point sound: one object per emitter point, sharing the voice's audio.
+        for (u32 k = 0; k < placement.count && k < MaxPlacementPoints; ++k) {
+            emit(ObjectBlock{
+                .key = key ^ (static_cast<u64>(k) << 60),
+                .position = placement.points[k],
+                .volume = placement.volume * placement.weights[k],
+                .priority = placement.priority,
+                .samples = scratch[key],
+            });
+        }
     }
 
     // Drop buffers of sounds that ended so the map doesn't grow without bound.

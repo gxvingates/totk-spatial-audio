@@ -120,9 +120,45 @@ struct Point {
     AudioCore::Spatial::Position local{};
     f32 distance{};
     Clock::time_point time{};
+    // Every distinct emitter point of this update (an entry can have several, e.g. two
+    // waterfalls of one sound). Nearest first is not guaranteed.
+    std::array<AudioCore::Spatial::Position, AudioCore::Spatial::MaxPlacementPoints> pts{};
+    std::array<f32, AudioCore::Spatial::MaxPlacementPoints> pts_dist{};
+    u32 n{0};
     u64 emitter_matrix{}; // diagnostics: emitter 3x4 matrix the point came from (x3)
     std::array<u64, 31> regs{}; // diagnostics: x0..x28, fp, sp at the point hook
 };
+
+/// Adds a point to `p`, merging near-duplicates and keeping the nearest MaxPlacementPoints.
+void AddPoint(Point& p, const AudioCore::Spatial::Position& pos, f32 dist) {
+    constexpr f32 merge_sq = 0.75f * 0.75f;
+    for (u32 i = 0; i < p.n; ++i) {
+        const f32 dx = p.pts[i][0] - pos[0], dy = p.pts[i][1] - pos[1], dz = p.pts[i][2] - pos[2];
+        if (dx * dx + dy * dy + dz * dz < merge_sq) {
+            if (dist < p.pts_dist[i]) {
+                p.pts[i] = pos;
+                p.pts_dist[i] = dist;
+            }
+            return;
+        }
+    }
+    if (p.n < p.pts.size()) {
+        p.pts[p.n] = pos;
+        p.pts_dist[p.n] = dist;
+        ++p.n;
+        return;
+    }
+    u32 far = 0;
+    for (u32 i = 1; i < p.n; ++i) {
+        if (p.pts_dist[i] > p.pts_dist[far]) {
+            far = i;
+        }
+    }
+    if (dist < p.pts_dist[far]) {
+        p.pts[far] = pos;
+        p.pts_dist[far] = dist;
+    }
+}
 
 /// Camera listener (listener 1), refreshed by every point hook. All object positions are expressed
 /// in this frame, because the player hears from the camera.
@@ -140,6 +176,7 @@ std::unordered_map<u32, u64> g_owner;    // node id -> sound object last seen on
 // Diagnostics, logged every few seconds.
 struct Stats {
     u64 points{}, listener2{}, fallback{}, followed{}, follow_far{}, follow_seen{}, misses{}, sounds{},
+        multipoint{},
         with_3d{}, with_entries{}, with_point{}, with_voice{}, voices{};
     f64 follow_dist_sum{};
     u64 sound_types[4]{};
@@ -154,12 +191,12 @@ void MaybeLogStats() {
     if (g_stats.last != Clock::time_point{}) {
         LOG_INFO(Kernel_SVC,
                  "TotK spatial 5s: point-hooks={} listener2-hooks={} fallback-positioned={} (via +0x168: {}, "
-                 "too-far: {}, avg-dist {:.1f}m) sound-hooks={} 3d={} entries={} positioned={} "
+                 "too-far: {}, avg-dist {:.1f}m) multi-point={} sound-hooks={} 3d={} entries={} positioned={} "
                  "voiced={} voices-tagged={} tracked-entries={}",
                  g_stats.points, g_stats.listener2, g_stats.fallback, g_stats.followed,
                  g_stats.follow_far,
                  g_stats.follow_seen ? g_stats.follow_dist_sum / g_stats.follow_seen : 0.0,
-                 g_stats.sounds, g_stats.with_3d, g_stats.with_entries,
+                 g_stats.multipoint, g_stats.sounds, g_stats.with_3d, g_stats.with_entries,
                  g_stats.with_point, g_stats.with_voice, g_stats.voices, g_points.size());
     }
     g_stats = Stats{};
@@ -218,15 +255,24 @@ void HookPoint(Core::System& system, const Layout& L, ThreadContext& ctx) {
     ++g_stats.points;
     MaybeLogStats();
     auto& p = g_points[entry];
-    // Several emitter points can feed one entry (area sounds); keep the nearest of this update.
-    if (now - p.time > std::chrono::milliseconds(20) || dist < p.distance) {
-        p = Point{local, dist, now, ctx.r[3]};
+    // Several emitter points can feed one entry (area sounds, paired waterfalls). Start a fresh
+    // set each update, track the nearest, and keep every distinct point.
+    if (now - p.time > std::chrono::milliseconds(20)) {
+        p = Point{};
+        p.local = local;
+        p.distance = dist;
+        p.time = now;
+        p.emitter_matrix = ctx.r[3];
         for (u32 i = 0; i < 29; ++i) {
             p.regs[i] = ctx.r[i];
         }
         p.regs[29] = ctx.fp;
         p.regs[30] = ctx.sp;
+    } else if (dist < p.distance) {
+        p.local = local;
+        p.distance = dist;
     }
+    AddPoint(p, local, dist);
 }
 
 /// Diagnostics: find a fixed pointer path sound -> ... -> emitter matrix, so positions can be read
@@ -319,9 +365,16 @@ void HookListener2(Core::System& system, const Listener2Site& S, ThreadContext& 
         return;
     }
     auto& p = g_points[entry];
-    if (now - p.time > std::chrono::milliseconds(20) || dist < p.distance) {
-        p = Point{local, dist, now};
+    if (now - p.time > std::chrono::milliseconds(20)) {
+        p = Point{};
+        p.local = local;
+        p.distance = dist;
+        p.time = now;
+    } else if (dist < p.distance) {
+        p.local = local;
+        p.distance = dist;
     }
+    AddPoint(p, local, dist);
 }
 
 /// Fallback position for sounds whose contributor entries never reached the point hook: follow the
@@ -559,11 +612,21 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
             if (it == g_points.end() || now - it->second.time > std::chrono::milliseconds(250)) {
                 continue;
             }
-            if (!have || it->second.distance < best.distance) {
-                best = it->second;
+            const Point& ep = it->second;
+            if (!have || ep.distance < best.distance) {
+                const Point keep = best;
+                best = ep;
+                // carry over points already merged from other entries
+                for (u32 k = 0; have && k < keep.n; ++k) {
+                    AddPoint(best, keep.pts[k], keep.pts_dist[k]);
+                }
                 have = true;
+            } else {
+                for (u32 k = 0; k < ep.n; ++k) {
+                    AddPoint(best, ep.pts[k], ep.pts_dist[k]);
+                }
             }
-            diag_point = it->second;
+            diag_point = ep;
         }
     }
     if (!have) {
@@ -615,6 +678,31 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
     const s32 delta = static_cast<s32>(mem.Read32(svoice + L.voice_list_delta));
     u64 node = mem.Read64(svoice + L.voice_list_head);
 
+    // One placement for every voice of this sound. Multi-point sounds get one object per point,
+    // power split by inverse distance (nearer points louder), sum of squared weights = 1.
+    AudioCore::Spatial::Placement placement{
+        .position = best.local,
+        .volume = 1.0f, // renderer supplies the game's gain
+        .priority = 1.0f / (1.0f + best.distance),
+    };
+    if (best.n > 1) {
+        f32 norm{0.0f};
+        for (u32 k = 0; k < best.n; ++k) {
+            const f32 w = 1.0f / std::max(best.pts_dist[k], 1.0f);
+            placement.points[k] = best.pts[k];
+            placement.weights[k] = w;
+            norm += w * w;
+        }
+        norm = std::sqrt(norm);
+        for (u32 k = 0; k < best.n; ++k) {
+            placement.weights[k] /= norm;
+        }
+        placement.count = best.n;
+        {
+            std::scoped_lock lk{g_points_mutex};
+            ++g_stats.multipoint;
+        }
+    }
     auto& bus = AudioCore::Spatial::ObjectBus::Get();
     for (u32 c = 0; c < channels && c < 8 && node != 0; ++c) {
         const u64 chobj = node - static_cast<s64>(delta);
@@ -636,12 +724,9 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
                 std::scoped_lock lk{g_points_mutex};
                 ++g_stats.voices;
             }
-            bus.SetPlacement(node_id, AudioCore::Spatial::Placement{
-                                          .position = best.local,
-                                          .volume = 1.0f, // renderer supplies the game's gain
-                                          .priority = 1.0f / (1.0f + best.distance),
-                                          .serial = serial,
-                                      });
+            auto voice_placement = placement;
+            voice_placement.serial = serial;
+            bus.SetPlacement(node_id, voice_placement);
         }
         node = mem.Read64(node + 8);
     }
