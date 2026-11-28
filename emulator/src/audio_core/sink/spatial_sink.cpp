@@ -146,6 +146,47 @@ std::array<f32, 3> SpeakerVector(const StaticSpeaker& s) {
     return {std::sin(az) * std::cos(el), std::sin(el), -std::cos(az) * std::cos(el)};
 }
 
+/// Decorrelator for extra copies of a multi-point sound: a cascade of three Schroeder all-pass
+/// filters with copy-specific delays. Identical audio from several directions comb-filters at
+/// the ears; decorrelated copies keep each source's spectrum but stop interfering.
+class Decorrelator {
+public:
+    explicit Decorrelator(u32 copy) {
+        static constexpr std::array<std::array<u32, 3>, 4> delays{{
+            {0, 0, 0}, {113, 337, 521}, {149, 389, 613}, {181, 433, 701}}};
+        for (u32 i = 0; i < 3; ++i) {
+            stages[i].buf.assign(std::max<u32>(delays[copy & 3][i], 1), 0.0f);
+        }
+        active = (copy & 3) != 0;
+    }
+
+    void Process(f32* data, u32 frames) {
+        if (!active) {
+            return;
+        }
+        for (auto& st : stages) {
+            const std::size_t d = st.buf.size();
+            for (u32 n = 0; n < frames; ++n) {
+                const f32 delayed = st.buf[st.pos];
+                const f32 in = data[n];
+                const f32 out = -Gain * in + delayed;
+                st.buf[st.pos] = in + Gain * out;
+                st.pos = st.pos + 1 == d ? 0 : st.pos + 1;
+                data[n] = out;
+            }
+        }
+    }
+
+private:
+    static constexpr f32 Gain = 0.6f;
+    struct Stage {
+        std::vector<f32> buf;
+        std::size_t pos{};
+    };
+    std::array<Stage, 3> stages;
+    bool active{false};
+};
+
 class SpatialSinkStream final : public SinkStream {
 public:
     SpatialSinkStream(Host& host, StreamType type_, u32 system_channels_, ComPtr<IMMDevice> device_,
@@ -494,6 +535,14 @@ private:
                 for (u32 n = 0; n < frames; ++n) {
                     out[n] = p.samples[n] * boost;
                 }
+                // Copies 1..3 of a multi-point sound carry the point index in key bits 60-61.
+                if (const u32 copy = static_cast<u32>(p.key >> 60) & 3; copy != 0) {
+                    auto dit = decorrelators.find(p.key);
+                    if (dit == decorrelators.end()) {
+                        dit = decorrelators.emplace(p.key, Decorrelator{copy}).first;
+                    }
+                    dit->second.Process(out, frames);
+                }
             }
         }
 
@@ -504,6 +553,7 @@ private:
                     std::fill_n(out, frames, 0.0f);
                 }
                 it->second.object->SetEndOfStream(0);
+                decorrelators.erase(it->first);
                 it = objects.erase(it);
             } else {
                 ++it;
@@ -602,6 +652,7 @@ private:
     std::array<f32*, BedChannels> bed_buffers{};
     std::array<std::array<f32, 3>, OverflowSpeakers.size()> speaker_vectors{};
     std::unordered_map<u64, ActiveObject> objects;
+    std::unordered_map<u64, Decorrelator> decorrelators;
     std::vector<Pending> pending;
     std::vector<s16> bed;
     std::vector<f32> overflow_mix;

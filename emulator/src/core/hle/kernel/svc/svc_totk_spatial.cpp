@@ -176,7 +176,7 @@ std::unordered_map<u32, u64> g_owner;    // node id -> sound object last seen on
 // Diagnostics, logged every few seconds.
 struct Stats {
     u64 points{}, listener2{}, fallback{}, followed{}, follow_far{}, follow_seen{}, misses{}, sounds{},
-        multipoint{},
+        multipoint{}, wide{},
         with_3d{}, with_entries{}, with_point{}, with_voice{}, voices{};
     f64 follow_dist_sum{};
     u64 sound_types[4]{};
@@ -191,12 +191,12 @@ void MaybeLogStats() {
     if (g_stats.last != Clock::time_point{}) {
         LOG_INFO(Kernel_SVC,
                  "TotK spatial 5s: point-hooks={} listener2-hooks={} fallback-positioned={} (via +0x168: {}, "
-                 "too-far: {}, avg-dist {:.1f}m) multi-point={} sound-hooks={} 3d={} entries={} positioned={} "
+                 "too-far: {}, avg-dist {:.1f}m) multi-point={} wide={} sound-hooks={} 3d={} entries={} positioned={} "
                  "voiced={} voices-tagged={} tracked-entries={}",
                  g_stats.points, g_stats.listener2, g_stats.fallback, g_stats.followed,
                  g_stats.follow_far,
                  g_stats.follow_seen ? g_stats.follow_dist_sum / g_stats.follow_seen : 0.0,
-                 g_stats.multipoint, g_stats.sounds, g_stats.with_3d, g_stats.with_entries,
+                 g_stats.multipoint, g_stats.wide, g_stats.sounds, g_stats.with_3d, g_stats.with_entries,
                  g_stats.with_point, g_stats.with_voice, g_stats.voices, g_points.size());
     }
     g_stats = Stats{};
@@ -599,6 +599,7 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
 
     Point best{};
     bool have = false;
+    u64 best_entry = 0;
     Point diag_point{};
     {
         const auto now = Clock::now();
@@ -616,6 +617,7 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
             if (!have || ep.distance < best.distance) {
                 const Point keep = best;
                 best = ep;
+                best_entry = e;
                 // carry over points already merged from other entries
                 for (u32 k = 0; have && k < keep.n; ++k) {
                     AddPoint(best, keep.pts[k], keep.pts_dist[k]);
@@ -685,6 +687,23 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
         .volume = 1.0f, // renderer supplies the game's gain
         .priority = 1.0f / (1.0f + best.distance),
     };
+    // Angular width from TotK's own bins: entry+1 = bin count (power of two), entry+0x28 = mask
+    // of occupied bins. Narrow sounds stay pure objects; wide ones keep part of TotK's 5.1 pan.
+    if (best_entry != 0) {
+        const u32 bins = mem.Read8(best_entry + 1);
+        if (bins != 0 && bins <= 64 && (bins & (bins - 1)) == 0) {
+            const u64 mask = mem.Read64(best_entry + 0x28);
+            const f32 width = static_cast<f32>(std::popcount(mask)) / static_cast<f32>(bins);
+            const f32 t = std::clamp((width - 0.125f) / (0.5f - 0.125f), 0.0f, 1.0f);
+            placement.object_share = 1.0f - 0.4f * t;
+            placement.bed_share =
+                std::sqrt(std::max(0.0f, 1.0f - placement.object_share * placement.object_share));
+            if (t > 0.0f) {
+                std::scoped_lock lk{g_points_mutex};
+                ++g_stats.wide;
+            }
+        }
+    }
     if (best.n > 1) {
         f32 norm{0.0f};
         for (u32 k = 0; k < best.n; ++k) {

@@ -38,6 +38,12 @@ bool ObjectBus::ToggleEnabled() {
     return now_on;
 }
 
+f32 ObjectBus::GetBedShare(u32 voice_id) const {
+    std::shared_lock lk{placement_mutex};
+    const auto it = placements.find(voice_id);
+    return it != placements.end() ? it->second.bed_share : 0.0f;
+}
+
 void ObjectBus::SetGain(u32 voice_id, f32 gain) {
     std::unique_lock lk{placement_mutex};
     gains[voice_id] = gain;
@@ -76,7 +82,7 @@ void ObjectBus::Write(u32 voice_id, std::span<const s32> mix_samples) {
         }
         placement = it->second;
         const auto g = gains.find(voice_id);
-        placement.volume = g != gains.end() ? g->second : 1.0f;
+        placement.volume = (g != gains.end() ? g->second : 1.0f) * placement.object_share;
     }
     Entry entry{
         .key = (static_cast<u64>(placement.serial) << 32) | voice_id,

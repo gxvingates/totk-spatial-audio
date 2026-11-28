@@ -28,6 +28,10 @@ struct Placement {
     std::array<Position, MaxPlacementPoints> points{};
     std::array<f32, MaxPlacementPoints> weights{};
     u32 count{0};
+    /// Width handling: the object carries object_share of the amplitude and TotK's own 5.1 pan
+    /// keeps bed_share (object_share^2 + bed_share^2 = 1). Point sources: 1 / 0.
+    f32 object_share{1.0f};
+    f32 bed_share{0.0f};
     f32 volume{1.0f};
     f32 priority{0.0f};
     /// Bumped by the plugin each time the voice slot starts a new sound, so a reused
@@ -56,6 +60,8 @@ public:
     /// Overall dry gain the game requested for this voice (from its mix volumes), applied as
     /// the object's volume so TotK's distance attenuation and mix levels are preserved.
     void SetGain(u32 voice_id, f32 gain);
+    /// Fraction of the game's dry pan to keep for a placed voice (0 for point sources).
+    f32 GetBedShare(u32 voice_id) const;
 
     /// Diagnostics: count placed voices by channel count (logged every few seconds).
     void CountPlacedVoice(u32 channel_count);

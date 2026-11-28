@@ -78,7 +78,7 @@ index ca6a236..e0bede9 100644
      GenerateEnd<VolumeRampCommand>(cmd);
  }
 diff --git a/src/audio_core/renderer/command/command_generator.cpp b/src/audio_core/renderer/command/command_generator.cpp
-index 44f2665..7b4a27c 100644
+index 44f2665..24297f3 100644
 --- a/src/audio_core/renderer/command/command_generator.cpp
 +++ b/src/audio_core/renderer/command/command_generator.cpp
 @@ -4,6 +4,12 @@
@@ -107,7 +107,7 @@ index 44f2665..7b4a27c 100644
  #include "audio_core/renderer/performance/entry_aspect.h"
  #include "audio_core/renderer/sink/device_sink_info.h"
  #include "audio_core/renderer/sink/sink_context.h"
-@@ -234,7 +243,76 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
+@@ -234,7 +243,97 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
  
          voice_info.prev_volume = voice_info.volume;
  
@@ -122,6 +122,23 @@ index 44f2665..7b4a27c 100644
 +            Spatial::ObjectBus::Get().IsPlaced(voice_info.node_id)) {
 +            f32 dry_power{0.0f};
 +            MixInfo* dry_mix{nullptr};
++            // Wide sounds keep part of TotK's own dry pan alongside the object.
++            const f32 bed_share{Spatial::ObjectBus::Get().GetBedShare(voice_info.node_id)};
++            const auto keep_dry_scaled = [&](std::span<const f32> vol, std::span<const f32> prev,
++                                             MixInfo* mix) {
++                if (bed_share <= 0.0f) {
++                    return;
++                }
++                std::array<f32, MaxMixBuffers> v{};
++                std::array<f32, MaxMixBuffers> pv{};
++                for (u32 b = 0; b < MaxMixBuffers && b < vol.size(); ++b) {
++                    v[b] = vol[b] * bed_share;
++                    pv[b] = b < prev.size() ? prev[b] * bed_share : v[b];
++                }
++                GenerateVoiceMixCommand(v, pv, voice_state, mix->buffer_offset, mix->buffer_count,
++                                        render_context.mix_buffer_count + channel,
++                                        voice_info.node_id);
++            };
 +            u32 n_dry{0};
 +            u32 n_wet{0};
 +            const auto sum_sq = [](std::span<const f32> v) {
@@ -151,6 +168,8 @@ index 44f2665..7b4a27c 100644
 +                                        voice_info.node_id);
 +                                } else {
 +                                    ++n_dry;
++                                    keep_dry_scaled(destination->GetMixVolume(),
++                                                    destination->GetMixVolumePrev(), mix_info);
 +                                    const f32 p = sum_sq(destination->GetMixVolume());
 +                                    if (p >= dry_power) {
 +                                        dry_power = p;
@@ -173,6 +192,8 @@ index 44f2665..7b4a27c 100644
 +                                            render_context.mix_buffer_count + channel,
 +                                            voice_info.node_id);
 +                } else {
++                    keep_dry_scaled(channel_resource.mix_volumes, channel_resource.prev_mix_volumes,
++                                    mix_info);
 +                    dry_power = sum_sq(channel_resource.mix_volumes);
 +                    dry_mix = mix_info;
 +                }
@@ -185,7 +206,7 @@ index 44f2665..7b4a27c 100644
              if (voice_info.splitter_id != UnusedSplitterId) {
                  auto i{channel};
                  auto destination{splitter_context.GetDestinationData(voice_info.splitter_id, i)};
-@@ -275,7 +353,81 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
+@@ -275,7 +374,81 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
      }
  }
  
