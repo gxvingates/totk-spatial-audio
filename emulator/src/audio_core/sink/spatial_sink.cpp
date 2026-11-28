@@ -152,7 +152,7 @@ std::array<f32, 3> SpeakerVector(const StaticSpeaker& s) {
 /// the ears; decorrelated copies keep each source's spectrum but stop interfering.
 class Decorrelator {
 public:
-    explicit Decorrelator(u32 copy) {
+    explicit Decorrelator(u32 copy, f32 gain) : gain{gain} {
         // Short, mutually prime delays (~0.5-3 ms at 48 kHz): enough to decorrelate copies
         // without the metallic ringing longer all-pass delays add to noise-like sounds.
         static constexpr std::array<std::array<u32, 3>, 4> delays{{
@@ -160,7 +160,7 @@ public:
         for (u32 i = 0; i < 3; ++i) {
             stages[i].buf.assign(std::max<u32>(delays[copy & 3][i], 1), 0.0f);
         }
-        active = (copy & 3) != 0;
+        active = (copy & 3) != 0 && gain > 0.0f;
     }
 
     void Process(f32* data, u32 frames) {
@@ -172,8 +172,8 @@ public:
             for (u32 n = 0; n < frames; ++n) {
                 const f32 delayed = st.buf[st.pos];
                 const f32 in = data[n];
-                const f32 out = -Gain * in + delayed;
-                st.buf[st.pos] = in + Gain * out;
+                const f32 out = -gain * in + delayed;
+                st.buf[st.pos] = in + gain * out;
                 st.pos = st.pos + 1 == d ? 0 : st.pos + 1;
                 data[n] = out;
             }
@@ -181,7 +181,7 @@ public:
     }
 
 private:
-    static constexpr f32 Gain = 0.45f;
+    f32 gain;
     struct Stage {
         std::vector<f32> buf;
         std::size_t pos{};
@@ -297,6 +297,32 @@ public:
             if (owns_objects) {
                 LOG_INFO(Audio_Sink, "Spatial: object gain trim {:+.1f} dB", db);
             }
+        }
+        //   EDEN_SPATIAL_HEIGHT_CROSSOVER=deg  elevation at which a sound is fully in the overhead
+        //                                     speakers (bed mode); lower = more height content
+        if (const char* h = std::getenv("EDEN_SPATIAL_HEIGHT_CROSSOVER")) {
+            height_crossover = std::clamp(static_cast<f32>(std::atof(h)), 10.0f, 90.0f);
+        }
+        //   EDEN_SPATIAL_DECORRELATION=g  all-pass gain 0..0.7 decorrelating the extra points of
+        //                                 multi-point sounds (0 off; higher = more spacious)
+        if (const char* d = std::getenv("EDEN_SPATIAL_DECORRELATION")) {
+            decorrelation = std::clamp(static_cast<f32>(std::atof(d)), 0.0f, 0.7f);
+        }
+        //   EDEN_SPATIAL_REAR_WIDTH=w  0..1, pushes sounds behind you out toward the rear
+        //                              speakers so sources behind stay apart (0 = exact)
+        if (const char* r = std::getenv("EDEN_SPATIAL_REAR_WIDTH")) {
+            rear_width = std::clamp(static_cast<f32>(std::atof(r)), 0.0f, 1.0f);
+        }
+        //   EDEN_SPATIAL_NEAR=m  sounds closer than this spread around you instead of pointing
+        //                        (a source at the listener has no meaningful direction)
+        if (const char* n = std::getenv("EDEN_SPATIAL_NEAR")) {
+            near_radius = std::clamp(static_cast<f32>(std::atof(n)), 0.0f, 5.0f);
+        }
+        if (owns_objects) {
+            LOG_INFO(Audio_Sink,
+                     "Spatial: height crossover {:.0f} deg, decorrelation {:.2f}, rear width "
+                     "{:.2f}, near radius {:.2f} m",
+                     height_crossover, decorrelation, rear_width, near_radius);
         }
         if (owns_objects && (solo_objects || height_scale != 1.0f)) {
             LOG_INFO(Audio_Sink, "Spatial: demo mode, solo objects={} height x{}", solo_objects,
@@ -555,6 +581,7 @@ private:
         f32 volume;
         f32 priority;
         std::vector<f32> samples;
+        f32 spread{0.0f};
     };
 
     /// Glides each sound's direction toward its latest position (~40 ms time constant) so
@@ -578,6 +605,9 @@ private:
         // Forget smoothing state for sounds not seen for ~1 s.
         if ((pass_counter & 127) == 0) {
             std::erase_if(smoothed, [&](const auto& kv) { return pass_counter - kv.second.last_pass > 100; });
+            std::erase_if(decorrelators, [&](const auto& kv) {
+                return !smoothed.contains(kv.first) && !objects.contains(kv.first);
+            });
         }
         Spatial::ObjectSource* source = test_source ? test_source.get() : g_object_source.load();
         if (!source) {
@@ -595,6 +625,22 @@ private:
                 // already in the object's volume. Place every object at a fixed distance with its
                 // exact direction so the endpoint renderer does not attenuate it a second time.
                 const f32 len = std::sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]);
+                // Near field: blend from pointing to surrounding as the sound reaches the listener.
+                const f32 spread = (near_radius > 0.0f && len < near_radius)
+                                       ? 1.0f - len / near_radius
+                                       : 0.0f;
+                if (rear_width > 0.0f && len > 1e-3f && pos[2] > 0.0f) {
+                    // Rear hemisphere: d = degrees off dead-behind, warped d' = 90 (d/90)^k.
+                    const f32 hz = std::sqrt(pos[0] * pos[0] + pos[2] * pos[2]);
+                    if (hz > 1e-4f) {
+                        constexpr f32 rad = std::numbers::pi_v<f32> / 180.0f;
+                        const f32 d = std::atan2(std::abs(pos[0]), pos[2]) / rad; // 0 behind, 90 side
+                        const f32 dw = 90.0f * std::pow(d / 90.0f, 1.0f - 0.6f * rear_width);
+                        const f32 sx = pos[0] < 0.0f ? -1.0f : 1.0f;
+                        pos[0] = sx * hz * std::sin(dw * rad);
+                        pos[2] = hz * std::cos(dw * rad);
+                    }
+                }
                 if (len > 1e-3f) {
                     const f32 k = object_distance / len;
                     pos = {pos[0] * k, pos[1] * k, pos[2] * k};
@@ -602,7 +648,8 @@ private:
                     pos = {0.0f, 0.0f, -object_distance};
                 }
                 pending.push_back(Pending{b.key, pos, b.volume, b.priority,
-                                          {b.samples.begin(), b.samples.begin() + frames}});
+                                          {b.samples.begin(), b.samples.begin() + frames},
+                                          spread});
             });
         }
 
@@ -621,7 +668,14 @@ private:
         // across the 7.1.4 static channels instead of becoming a dynamic object. The endpoint
         // renders those channels like any speaker bed (smooth headphone virtualisation).
         if (bed_mode) {
-            for (const auto& p : pending) {
+            for (auto& p : pending) {
+                if (const u32 copy = static_cast<u32>(p.key >> 60) & 3; copy != 0) {
+                    auto dit = decorrelators.find(p.key);
+                    if (dit == decorrelators.end()) {
+                        dit = decorrelators.emplace(p.key, Decorrelator{copy, decorrelation}).first;
+                    }
+                    dit->second.Process(p.samples.data(), frames);
+                }
                 PanToStatics(p, frames);
             }
             pending.clear();
@@ -655,7 +709,7 @@ private:
                 if (const u32 copy = static_cast<u32>(p.key >> 60) & 3; copy != 0) {
                     auto dit = decorrelators.find(p.key);
                     if (dit == decorrelators.end()) {
-                        dit = decorrelators.emplace(p.key, Decorrelator{copy}).first;
+                        dit = decorrelators.emplace(p.key, Decorrelator{copy, decorrelation}).first;
                     }
                     dit->second.Process(out, frames);
                 }
@@ -731,9 +785,17 @@ private:
                 }
             }
         };
-        const f32 t = std::clamp(el / 45.0f, 0.0f, 1.0f);
-        pan_ring(ear, std::cos(t * pi / 2.0f));
-        pan_ring(top, std::sin(t * pi / 2.0f));
+        const f32 t = std::clamp(el / height_crossover, 0.0f, 1.0f);
+        const f32 pointed = std::sqrt(std::max(0.0f, 1.0f - p.spread * p.spread));
+        pan_ring(ear, pointed * std::cos(t * pi / 2.0f));
+        pan_ring(top, pointed * std::sin(t * pi / 2.0f));
+        if (p.spread > 0.0f) {
+            // Even, constant-power spread over the ear-level ring.
+            const f32 each = p.spread / std::sqrt(static_cast<f32>(ear.size()));
+            for (const auto& [a, s] : ear) {
+                gains[s] += each;
+            }
+        }
 
         const f32 vol = std::max(p.volume * object_gain, 0.0f);
         for (std::size_t i = 0; i < gains.size(); ++i) {
@@ -828,6 +890,10 @@ private:
     f32 cue_phase{0.0f};
     u32 cue_left{0};
     f32 height_scale{1.0f};
+    f32 height_crossover{45.0f};
+    f32 decorrelation{0.45f};
+    f32 rear_width{0.0f};
+    f32 near_radius{0.75f};
     u64 passes{};
     u32 heartbeat{};
     u64 wait_timeouts{};
