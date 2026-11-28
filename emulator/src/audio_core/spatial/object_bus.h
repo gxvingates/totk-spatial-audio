@@ -34,6 +34,9 @@ struct Placement {
     f32 bed_share{0.0f};
     /// Filled by the bus from the game's own 5.1 pan of this voice (see SetVanillaPan).
     f32 vanilla_spread{0.0f};
+    /// 0..1: how much the game re-picks this sound's emitter points every update (set by the
+    /// hook). Only re-picked emitter sets (grass/leaves ambience) take the game's spread.
+    f32 repicked{0.0f};
     std::array<f32, 5> vanilla_shape{};
     f32 volume{1.0f};
     f32 priority{0.0f};

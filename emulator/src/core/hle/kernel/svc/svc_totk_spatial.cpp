@@ -194,6 +194,9 @@ struct JumpWatch {
     f32 distance{}, width{-1.0f};
     bool fallback{};
     bool vanilla{};            // left to the game's own mix for the rest of the sound's life
+    std::array<std::array<f32, 3>, AudioCore::Spatial::MaxPlacementPoints> prev_world{};
+    u32 prev_n{};
+    f32 repick{};              // 0 = emitters fixed in the world .. 1 = re-picked every update
     const char* reason{"no"};
     Clock::time_point bins_logged{};
 };
@@ -812,6 +815,36 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
                 j.reason = "jumps";
             }
         }
+        // Emitter re-picking: how many of this update's points are not where any point was last
+        // update (in world space, 1 m tolerance). Fixed emitters (crickets, birds in trees, a
+        // river) score ~0 even while you walk; the grass/leaves ambience, whose points the game
+        // re-picks around the view every update, scores high.
+        if (best.n > 1) {
+            std::array<std::array<f32, 3>, AudioCore::Spatial::MaxPlacementPoints> w{};
+            u32 moved = 0;
+            for (u32 k = 0; k < best.n; ++k) {
+                const auto& lp = best.pts[k];
+                w[k] = {cm[0] * lp[0] + cm[1] * lp[1] + cm[2] * lp[2] + g_camera.pos[0],
+                        cm[4] * lp[0] + cm[5] * lp[1] + cm[6] * lp[2] + g_camera.pos[1],
+                        cm[8] * lp[0] + cm[9] * lp[1] + cm[10] * lp[2] + g_camera.pos[2]};
+                bool found = false;
+                for (u32 o = 0; o < j.prev_n && !found; ++o) {
+                    const f32 dx = w[k][0] - j.prev_world[o][0], dy = w[k][1] - j.prev_world[o][1],
+                              dz = w[k][2] - j.prev_world[o][2];
+                    found = dx * dx + dy * dy + dz * dz < 1.0f;
+                }
+                moved += found ? 0 : 1;
+            }
+            if (j.prev_n > 0) {
+                const f32 frac = static_cast<f32>(moved) / static_cast<f32>(best.n);
+                j.repick += (frac - j.repick) * 0.1f;
+            }
+            j.prev_world = w;
+            j.prev_n = best.n;
+        } else {
+            j.prev_n = 0;
+        }
+        placement.repicked = j.repick;
         j.dir = dir;
         j.last = now;
         ++j.updates;
@@ -865,7 +898,8 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
                                     best.pts_dist[k]);
             }
             const auto& cf = g_camera.m;
-            line += std::format(" camyaw{:.0f}", std::atan2(-cf[2], -cf[10]) * 57.2958f);
+            line += std::format(" camyaw{:.0f} repick{:.2f}", std::atan2(-cf[2], -cf[10]) * 57.2958f,
+                                j.repick);
             LOG_INFO(Kernel_SVC, "TotK spatial bins sound={:#x}{}", sound, line);
         }
         if (handback_on && j.vanilla) {

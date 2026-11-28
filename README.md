@@ -37,8 +37,8 @@ Run `mod/play-totk-spatial.bat`. In game, **F3** cycles the render mode and a vo
 
 | Mode | What you get |
 |---|---|
-| Bed | Positions panned across virtual 7.1.4 speakers (4 overhead). Best on headphones so far |
-| Hybrid | Point sources (voices, footsteps, weapons) as exact objects, wide sounds in the bed |
+| Bed | Positions panned across virtual 7.1.4 speakers (4 overhead) |
+| Hybrid (default) | Point sources (voices, footsteps, weapons) as exact objects, wide sounds in the bed. Best on headphones so far |
 | Objects | Every sound as its own Atmos object. Intended for a real 7.1.4 system |
 | Vanilla | The game's original mix, for A/B comparison |
 
@@ -67,8 +67,9 @@ top of the launcher.
 ### To do: real spatial audio first
 
 - [x] Decompiled TotK's bin panner: near sounds and ambience are played wide on purpose
-- [x] Game-measured spread applied to multi-emitter ambience only (applying it to every sound made the world sound like vanilla)
-- [ ] Leaves/grass ambience: confirm the game-measured spread fixes the whirl
+- [x] Game-measured spread applied only to emitter sets the game re-picks every update (grass/leaves); fixed emitter sets (crickets, birds) and single sounds stay exact
+- [x] Hybrid is the default mode (best so far on headphones)
+- [ ] Leaves/grass ambience: still sits slightly above and around you; decide if it needs work
 - [ ] Overhead sounds on headphones: further polish of the remaining tint
 - [ ] Waterfalls behind you: keep two sources apart without exaggerating directions
 - [ ] Test objects and hybrid modes on the 7.1.4 home theater (AV Receiver over HDMI, rear EQ 0)

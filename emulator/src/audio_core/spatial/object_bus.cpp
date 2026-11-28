@@ -313,6 +313,7 @@ void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
                 .diffuse = placement.object_share < 0.99f,
                 .spread = placement.vanilla_spread,
                 .shape = placement.vanilla_shape,
+                .repicked = placement.repicked,
             });
             continue;
         }
@@ -331,6 +332,7 @@ void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
                 .multipoint = true,
                 .spread = placement.vanilla_spread,
                 .shape = placement.vanilla_shape,
+                .repicked = placement.repicked,
             });
         }
     }

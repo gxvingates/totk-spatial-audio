@@ -22,7 +22,7 @@ rem   EDEN_SPATIAL_REAR_SPREAD        0-1, blend sounds behind you into TotK's o
 rem   Objects mode only:
 rem   EDEN_SPATIAL_OBJECT_DISTANCE    object distance in meters (1 sounded best on headphones)
 rem   EDEN_SPATIAL_REAR_EQ            headphone rear-tone compensation, dB (0 on speakers)
-set EDEN_SPATIAL_RENDER=bed
+set EDEN_SPATIAL_RENDER=hybrid
 set EDEN_SPATIAL_OBJECT_DB=0
 set EDEN_SPATIAL_HEIGHT_CROSSOVER=30
 set EDEN_SPATIAL_DECORRELATION=0.55

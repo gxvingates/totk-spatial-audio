@@ -755,7 +755,11 @@ private:
                 // The game's own spread for this sound (near sounds and ambience are played wide
                 // by TotK's panner), scaled by EDEN_SPATIAL_VANILLA_SPREAD.
                 // Only for multi-emitter ambience (grass, leaves): single sounds stay exact points.
-                const f32 game_spread = b.multipoint ? b.spread : 0.0f;
+                // ...and only when the game re-picks the emitters (fixed emitter sets such as
+                // crickets or birds in trees stay exact).
+                const f32 game_spread =
+                    b.multipoint ? b.spread * std::clamp((b.repicked - 0.2f) / 0.4f, 0.0f, 1.0f)
+                                 : 0.0f;
                 const f32 spread = std::max(std::clamp((game_spread - 0.1f) / 0.6f, 0.0f, 1.0f) *
                                                 vanilla_spread,
                                             (near_radius > 0.0f && len < near_radius)

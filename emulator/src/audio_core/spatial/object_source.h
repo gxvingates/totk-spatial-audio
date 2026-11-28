@@ -36,6 +36,8 @@ struct ObjectBlock {
     /// from the game's 5.1 mix volumes, and that 5.1 power shape (FL FR FC SL SR, sum 1).
     f32 spread{0.0f};
     std::array<f32, 5> shape{};
+    /// 0..1, how much the game re-picks this sound's emitter points every update.
+    f32 repicked{0.0f};
 };
 
 /// Supplies positional audio to the spatial sink. Called on the sink's render
