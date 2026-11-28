@@ -18,6 +18,7 @@
 #include "core/hle/kernel/svc/svc_totk_spatial.h"
 
 #include <array>
+#include <cstdlib>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -702,6 +703,24 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
                 std::scoped_lock lk{g_points_mutex};
                 ++g_stats.wide;
             }
+        }
+    }
+    // Rear spread: as the sound moves behind the listener, shift part of its energy to TotK's
+    // own 5.1 pan (vanilla's smoother rear rendering on headphones). EDEN_SPATIAL_REAR_SPREAD
+    // in 0..1 scales it; 0 keeps rear sounds as pure objects.
+    {
+        static const f32 rear_spread = [] {
+            const char* v = std::getenv("EDEN_SPATIAL_REAR_SPREAD");
+            return v ? std::clamp(static_cast<f32>(std::atof(v)), 0.0f, 1.0f) : 0.0f;
+        }();
+        const auto& q = best.local;
+        const f32 len = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+        const f32 rear = len > 1e-3f ? std::clamp(q[2] / len, 0.0f, 1.0f) : 0.0f;
+        const f32 rear_share = 1.0f - 0.4f * rear * rear_spread;
+        if (rear_share < placement.object_share) {
+            placement.object_share = rear_share;
+            placement.bed_share = std::sqrt(
+                std::max(0.0f, 1.0f - placement.object_share * placement.object_share));
         }
     }
     if (best.n > 1) {

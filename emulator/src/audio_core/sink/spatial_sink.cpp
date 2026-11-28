@@ -39,7 +39,7 @@ using Microsoft::WRL::ComPtr;
 
 constexpr u32 SampleRate = 48000;
 constexpr u32 BedChannels = 6; // Switch layout: FL FR C LFE BL BR
-constexpr f32 ObjectDistance = 1.0f; // meters
+constexpr f32 DefaultObjectDistance = 1.0f; // meters
 
 std::atomic<Spatial::ObjectSource*> g_object_source{nullptr};
 
@@ -152,8 +152,10 @@ std::array<f32, 3> SpeakerVector(const StaticSpeaker& s) {
 class Decorrelator {
 public:
     explicit Decorrelator(u32 copy) {
+        // Short, mutually prime delays (~0.5-3 ms at 48 kHz): enough to decorrelate copies
+        // without the metallic ringing longer all-pass delays add to noise-like sounds.
         static constexpr std::array<std::array<u32, 3>, 4> delays{{
-            {0, 0, 0}, {113, 337, 521}, {149, 389, 613}, {181, 433, 701}}};
+            {0, 0, 0}, {23, 61, 131}, {29, 71, 109}, {37, 53, 97}}};
         for (u32 i = 0; i < 3; ++i) {
             stages[i].buf.assign(std::max<u32>(delays[copy & 3][i], 1), 0.0f);
         }
@@ -178,7 +180,7 @@ public:
     }
 
 private:
-    static constexpr f32 Gain = 0.6f;
+    static constexpr f32 Gain = 0.45f;
     struct Stage {
         std::vector<f32> buf;
         std::size_t pos{};
@@ -262,6 +264,13 @@ public:
         solo_objects = std::getenv("EDEN_SPATIAL_SOLO") != nullptr;
         if (const char* h = std::getenv("EDEN_SPATIAL_HEIGHT")) {
             height_scale = std::clamp(static_cast<f32>(std::atof(h)), 0.0f, 20.0f);
+        }
+        //   EDEN_SPATIAL_OBJECT_DISTANCE=m  fixed object distance in meters (direction exact)
+        if (const char* d = std::getenv("EDEN_SPATIAL_OBJECT_DISTANCE")) {
+            object_distance = std::clamp(static_cast<f32>(std::atof(d)), 0.5f, 20.0f);
+            if (owns_objects) {
+                LOG_INFO(Audio_Sink, "Spatial: object distance {:.1f} m", object_distance);
+            }
         }
         //   EDEN_SPATIAL_REAR_EQ=n   rear timbral compensation for headphones, max boost in dB
         //                            (0 disables; use 0 on real speakers)
@@ -556,10 +565,10 @@ private:
                 // exact direction so the endpoint renderer does not attenuate it a second time.
                 const f32 len = std::sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]);
                 if (len > 1e-3f) {
-                    const f32 k = ObjectDistance / len;
+                    const f32 k = object_distance / len;
                     pos = {pos[0] * k, pos[1] * k, pos[2] * k};
                 } else {
-                    pos = {0.0f, 0.0f, -ObjectDistance};
+                    pos = {0.0f, 0.0f, -object_distance};
                 }
                 pending.push_back(Pending{b.key, pos, b.volume, b.priority,
                                           {b.samples.begin(), b.samples.begin() + frames}});
@@ -737,6 +746,7 @@ private:
     HANDLE event{};
     bool solo_objects{false};
     f32 object_gain{1.0f};
+    f32 object_distance{DefaultObjectDistance};
     f32 rear_eq_db{0.0f};
     bool f3_was_down{false};
     f32 cue_freq{0.0f};
