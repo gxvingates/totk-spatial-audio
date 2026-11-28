@@ -1,0 +1,13 @@
+@nsobid-082CE09B06E33A123CB1E2770F5F9147709033DB
+@flag offset_shift 0x100
+// TotK Spatial Audio hooks for TotK 1.0.0 (main build 082CE09B...).
+// Each replaces one instruction with an svc that Eden's TotK spatial handler intercepts and
+// emulates. Requires the totk-spatial Eden build; on any other emulator these svcs will crash.
+@enabled
+// point hook (FUN_7100a5ca2c): was  ldp s0, s1, [x29, #-0x88]   (a0076f2d)
+00A5CE9C 011C00D4
+// sound hook (FUN_71009c67b8): was  sub sp, sp, #0xd0           (ff4303d1)
+009C67B8 211C00D4
+// listener-2 hook (FUN_7100a5b798): was  ldr x21, [x27, #0xb8]  (755f40f9)
+00A5BC14 811C00D4
+@stop

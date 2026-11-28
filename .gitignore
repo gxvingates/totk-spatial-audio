@@ -28,3 +28,6 @@ out/
 *.user
 .DS_Store
 Thumbs.db
+
+# Our own hook patches (offsets + svc bytes only, no game code)
+!mod/SpatialAudio/exefs/
