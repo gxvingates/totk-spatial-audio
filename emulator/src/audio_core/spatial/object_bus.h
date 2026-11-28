@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <mutex>
@@ -47,6 +48,9 @@ public:
     /// the object's volume so TotK's distance attenuation and mix levels are preserved.
     void SetGain(u32 voice_id, f32 gain);
 
+    /// Diagnostics: count placed voices by channel count (logged every few seconds).
+    void CountPlacedVoice(u32 channel_count);
+
     /// Placements not refreshed for this long are treated as gone.
     static constexpr std::chrono::milliseconds PlacementTimeout{300};
 
@@ -74,6 +78,9 @@ private:
     mutable std::shared_mutex placement_mutex;
     std::unordered_map<u32, Placement> placements;
     std::unordered_map<u32, f32> gains;
+    std::atomic<u64> placed_mono{};
+    std::atomic<u64> placed_multi{};
+    std::chrono::steady_clock::time_point last_diag{};
 
     Packet building; // producer-thread only
 

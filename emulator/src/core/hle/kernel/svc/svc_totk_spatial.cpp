@@ -22,7 +22,12 @@
 #include <chrono>
 #include <cmath>
 #include <mutex>
+#include <algorithm>
+#include <string>
 #include <unordered_map>
+#include <vector>
+
+#include <format>
 
 #include "audio_core/spatial/object_bus.h"
 #include "common/logging.h"
@@ -101,6 +106,8 @@ const Layout* LayoutFor(u32 imm) {
     case 0xE0:
     case 0xE1:
         return &Totk100;
+    case 0xE4:
+        return &Totk100;
     case 0xE2:
     case 0xE3:
         return &Totk110;
@@ -113,7 +120,17 @@ struct Point {
     AudioCore::Spatial::Position local{};
     f32 distance{};
     Clock::time_point time{};
+    u64 emitter_matrix{}; // diagnostics: emitter 3x4 matrix the point came from (x3)
+    std::array<u64, 31> regs{}; // diagnostics: x0..x28, fp, sp at the point hook
 };
+
+/// Camera listener (listener 1), refreshed by every point hook. All object positions are expressed
+/// in this frame, because the player hears from the camera.
+struct Camera {
+    std::array<f32, 12> m{}; // row-major 3x4 world matrix
+    std::array<f32, 3> pos{};
+    Clock::time_point time{};
+} g_camera;
 
 std::mutex g_points_mutex;
 std::unordered_map<u64, Point> g_points; // contributor entry -> nearest point this update
@@ -122,7 +139,7 @@ std::unordered_map<u32, u64> g_owner;    // node id -> sound object last seen on
 
 // Diagnostics, logged every few seconds.
 struct Stats {
-    u64 points{}, sounds{}, with_3d{}, with_entries{}, with_point{}, with_voice{}, voices{};
+    u64 points{}, listener2{}, fallback{}, followed{}, misses{}, sounds{}, with_3d{}, with_entries{}, with_point{}, with_voice{}, voices{};
     u64 sound_types[4]{};
     Clock::time_point last{};
 } g_stats;
@@ -134,9 +151,9 @@ void MaybeLogStats() {
     }
     if (g_stats.last != Clock::time_point{}) {
         LOG_INFO(Kernel_SVC,
-                 "TotK spatial 5s: point-hooks={} sound-hooks={} 3d={} entries={} positioned={} "
+                 "TotK spatial 5s: point-hooks={} listener2-hooks={} fallback-positioned={} (via +0x168: {}) sound-hooks={} 3d={} entries={} positioned={} "
                  "voiced={} voices-tagged={} tracked-entries={}",
-                 g_stats.points, g_stats.sounds, g_stats.with_3d, g_stats.with_entries,
+                 g_stats.points, g_stats.listener2, g_stats.fallback, g_stats.followed, g_stats.sounds, g_stats.with_3d, g_stats.with_entries,
                  g_stats.with_point, g_stats.with_voice, g_stats.voices, g_points.size());
     }
     g_stats = Stats{};
@@ -189,13 +206,298 @@ void HookPoint(Core::System& system, const Layout& L, ThreadContext& ctx) {
 
     const auto now = Clock::now();
     std::scoped_lock lk{g_points_mutex};
+    g_camera.m = m;
+    g_camera.pos = l;
+    g_camera.time = now;
     ++g_stats.points;
     MaybeLogStats();
     auto& p = g_points[entry];
     // Several emitter points can feed one entry (area sounds); keep the nearest of this update.
     if (now - p.time > std::chrono::milliseconds(20) || dist < p.distance) {
+        p = Point{local, dist, now, ctx.r[3]};
+        for (u32 i = 0; i < 29; ++i) {
+            p.regs[i] = ctx.r[i];
+        }
+        p.regs[29] = ctx.fp;
+        p.regs[30] = ctx.sp;
+    }
+}
+
+/// Diagnostics: find a fixed pointer path sound -> ... -> emitter matrix, so positions can be read
+/// for every 3D sound directly. Breadth-first over the sound's pointer graph, depth <= 3.
+std::unordered_map<std::string, u32> g_paths;
+Clock::time_point g_paths_logged{};
+
+void FindEmitterPath(Core::Memory::Memory& mem, u64 sound, const Point& pt) {
+    const u64 target = pt.emitter_matrix;
+    struct Node {
+        u64 addr;
+        std::string path;
+    };
+    std::vector<Node> frontier{{sound, "sound"}};
+    for (int depth = 0; depth < 3; ++depth) {
+        std::vector<Node> next;
+        for (const auto& n : frontier) {
+            if (!mem.IsValidVirtualAddressRange(n.addr, 0x200)) {
+                continue;
+            }
+            for (u64 off = 0; off < 0x200; off += 8) {
+                const u64 q = mem.Read64(n.addr + off);
+                if (q == target || (q < target && target - q <= 0x80 && (target - q) % 4 == 0)) {
+                    const std::string path = n.path + std::format("->+{:#x}", off) +
+                                             (q == target ? "" : std::format(" (matrix at +{:#x})", target - q));
+                    ++g_paths[path];
+                }
+                // Any pointer the point hook had in a register (emitter object, list, params...).
+                for (u32 r = 0; r < 31; ++r) {
+                    const u64 v = pt.regs[r];
+                    if (v >= 0x2000000000 && v < 0x2200000000 && q == v && r != 3) {
+                        ++g_paths[n.path + std::format("->+{:#x} == point-hook {}", off,
+                                                       r == 29 ? std::string("fp")
+                                                               : r == 30 ? std::string("sp")
+                                                                         : std::format("x{}", r))];
+                    }
+                }
+                if (depth < 2 && ((q >= 0x2000000000 && q < 0x2200000000) ||
+                                  (q >= 0x80000000 && q < 0x100000000)) && next.size() < 256) {
+                    next.push_back({q, n.path + std::format("->+{:#x}", off)});
+                }
+            }
+        }
+        frontier = std::move(next);
+    }
+}
+
+/// Listener-2 (player-centred) emitter points. Only the emitter's world position is used; it is
+/// placed relative to the camera listener captured by HookPoint.
+struct Listener2Site {
+    s64 emitter_fp_offset; // emitter world position at [x29 + this]
+    u32 entry_reg;
+    // replaced instruction: ldr x<dst>, [x<base>, #imm]
+    u32 ldr_dst;
+    u32 ldr_base;
+    u64 ldr_imm;
+};
+
+constexpr Listener2Site Totk100Listener2{
+    .emitter_fp_offset = -0x58, .entry_reg = 26, .ldr_dst = 21, .ldr_base = 27, .ldr_imm = 0xb8};
+
+void HookListener2(Core::System& system, const Listener2Site& S, ThreadContext& ctx) {
+    auto& mem = system.ApplicationMemory();
+    ctx.r[S.ldr_dst] = mem.Read64(ctx.r[S.ldr_base] + S.ldr_imm);
+
+    const u64 entry = ctx.r[S.entry_reg];
+    if (entry == 0) {
+        return;
+    }
+    const u64 fp = ctx.fp;
+    const std::array<f32, 3> e{ReadF32(mem, fp + S.emitter_fp_offset),
+                               ReadF32(mem, fp + S.emitter_fp_offset + 4),
+                               ReadF32(mem, fp + S.emitter_fp_offset + 8)};
+    const auto now = Clock::now();
+    std::scoped_lock lk{g_points_mutex};
+    ++g_stats.listener2;
+    if (now - g_camera.time > std::chrono::milliseconds(250)) {
+        return; // no fresh camera yet
+    }
+    const auto& m = g_camera.m;
+    const std::array<f32, 3> d{e[0] - g_camera.pos[0], e[1] - g_camera.pos[1],
+                               e[2] - g_camera.pos[2]};
+    const AudioCore::Spatial::Position local{
+        m[0] * d[0] + m[4] * d[1] + m[8] * d[2],
+        m[1] * d[0] + m[5] * d[1] + m[9] * d[2],
+        m[2] * d[0] + m[6] * d[1] + m[10] * d[2],
+    };
+    const f32 dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (!std::isfinite(dist) || dist > 5000.0f) {
+        return;
+    }
+    auto& p = g_points[entry];
+    if (now - p.time > std::chrono::milliseconds(20) || dist < p.distance) {
         p = Point{local, dist, now};
     }
+}
+
+/// Fallback position for sounds whose contributor entries never reached the point hook: follow the
+/// panner -> emitter links found in game (sound+0x148 -> slot -> object, matrix at +0x20) and
+/// accept the nearest candidate that is a genuine rigid transform.
+bool IsRigid(const std::array<f32, 12>& m) {
+    for (const f32 v : m) {
+        if (!std::isfinite(v)) {
+            return false;
+        }
+    }
+    const auto dot = [&](int a, int b) {
+        return m[a] * m[b] + m[a + 4] * m[b + 4] + m[a + 8] * m[b + 8];
+    };
+    for (int c = 0; c < 3; ++c) {
+        if (std::abs(dot(c, c) - 1.0f) > 0.02f) {
+            return false; // column not unit length
+        }
+    }
+    if (std::abs(dot(0, 1)) > 0.02f || std::abs(dot(0, 2)) > 0.02f || std::abs(dot(1, 2)) > 0.02f) {
+        return false;
+    }
+    return std::abs(m[3]) < 20000.0f && std::abs(m[7]) < 20000.0f && std::abs(m[11]) < 20000.0f &&
+           (std::abs(m[3]) + std::abs(m[7]) + std::abs(m[11])) > 0.01f;
+}
+
+/// Diagnostics for sounds with no position: search the sound's pointer graph for rigid transforms
+/// and log the path plus distance from the camera, along with listener ids and panner class.
+struct MissStat {
+    u32 hits{};
+    f64 dist_sum{};
+};
+std::unordered_map<std::string, MissStat> g_miss_paths;
+std::unordered_map<std::string, u32> g_miss_kinds;
+Clock::time_point g_miss_logged{};
+
+void ProbeUnpositioned(Core::Memory::Memory& mem, u64 sound, u64 list_entries, u32 count) {
+    // listener ids and panner class
+    std::string kind = "listeners=";
+    for (u32 i = 0; i < count && i < 4; ++i) {
+        const u64 e = mem.Read64(list_entries + 8ull * i);
+        kind += e ? std::format("{}{}", mem.Read16(e + 2), (mem.Read8(e) & 1) ? "a" : "i") : "-";
+        kind += ",";
+    }
+    const u64 panner = mem.Read64(sound + 0x148);
+    kind += std::format(" panner-vt={:#x}", panner ? mem.Read64(panner) : 0);
+    ++g_miss_kinds[kind];
+
+    struct Node {
+        u64 addr;
+        std::string path;
+    };
+    std::vector<Node> frontier{{sound, "sound"}};
+    for (int depth = 0; depth < 3; ++depth) {
+        std::vector<Node> next;
+        for (const auto& n : frontier) {
+            if (!mem.IsValidVirtualAddressRange(n.addr, 0x200)) {
+                continue;
+            }
+            for (u64 off = 0; off < 0x200; off += 8) {
+                const u64 q = mem.Read64(n.addr + off);
+                if (q < 0x2000000000 || q >= 0x2200000000 || !mem.IsValidVirtualAddressRange(q, 0x90)) {
+                    continue;
+                }
+                for (u64 k = 0; k <= 0x60; k += 0x10) {
+                    std::array<f32, 12> m{};
+                    for (u32 i = 0; i < 12; ++i) {
+                        m[i] = ReadF32(mem, q + k + 4 * i);
+                    }
+                    if (!IsRigid(m)) {
+                        continue;
+                    }
+                    const f32 dx = m[3] - g_camera.pos[0], dy = m[7] - g_camera.pos[1],
+                              dz = m[11] - g_camera.pos[2];
+                    const f32 dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    if (dist > 500.0f) {
+                        continue;
+                    }
+                    auto& st = g_miss_paths[n.path + std::format("->+{:#x} (matrix at +{:#x})", off, k)];
+                    ++st.hits;
+                    st.dist_sum += dist;
+                }
+                if (depth < 2 && next.size() < 192) {
+                    next.push_back({q, n.path + std::format("->+{:#x}", off)});
+                }
+            }
+        }
+        frontier = std::move(next);
+    }
+
+    const auto now = Clock::now();
+    if (now - g_miss_logged > std::chrono::seconds(10)) {
+        g_miss_logged = now;
+        std::vector<std::pair<u32, std::string>> top;
+        for (const auto& [path, st] : g_miss_paths) {
+            top.emplace_back(st.hits, std::format("{} avg-dist={:.1f}m", path, st.dist_sum / st.hits));
+        }
+        std::sort(top.rbegin(), top.rend());
+        for (size_t i = 0; i < top.size() && i < 12; ++i) {
+            LOG_INFO(Kernel_SVC, "TotK spatial MISS-path x{}: {}", top[i].first, top[i].second);
+        }
+        std::vector<std::pair<u32, std::string>> kinds;
+        for (const auto& [k, n] : g_miss_kinds) {
+            kinds.emplace_back(n, k);
+        }
+        std::sort(kinds.rbegin(), kinds.rend());
+        for (size_t i = 0; i < kinds.size() && i < 8; ++i) {
+            LOG_INFO(Kernel_SVC, "TotK spatial MISS-kind x{}: {}", kinds[i].first, kinds[i].second);
+        }
+    }
+}
+
+bool FallbackPosition(Core::Memory::Memory& mem, u64 sound, Point& out) {
+    if (Clock::now() - g_camera.time > std::chrono::milliseconds(250)) {
+        return false;
+    }
+    const auto place = [&](const std::array<f32, 12>& m, Point& p) {
+        const auto& c = g_camera.m;
+        const std::array<f32, 3> d{m[3] - g_camera.pos[0], m[7] - g_camera.pos[1],
+                                   m[11] - g_camera.pos[2]};
+        p.distance = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        p.local = {c[0] * d[0] + c[4] * d[1] + c[8] * d[2], c[1] * d[0] + c[5] * d[1] + c[9] * d[2],
+                   c[2] * d[0] + c[6] * d[1] + c[10] * d[2]};
+        p.time = Clock::now();
+    };
+    // 1) The transform the sound follows: sound+0x168 -> 3x4 world matrix. Found on every
+    //    listener-2-only sound sampled in game (blacksmith, impacts, ...).
+    if (const u64 follow = mem.Read64(sound + 0x168);
+        follow >= 0x2000000000 && follow < 0x2200000000 &&
+        mem.IsValidVirtualAddressRange(follow, 48)) {
+        std::array<f32, 12> m{};
+        for (u32 i = 0; i < 12; ++i) {
+            m[i] = ReadF32(mem, follow + 4 * i);
+        }
+        if (IsRigid(m)) {
+            place(m, out);
+            if (out.distance < 3000.0f) {
+                ++g_stats.followed;
+                return true;
+            }
+        }
+    }
+    // 2) Panner -> emitter links.
+    const u64 panner = mem.Read64(sound + 0x148);
+    if (panner == 0 || !mem.IsValidVirtualAddressRange(panner + 0x1c0, 0x40)) {
+        return false;
+    }
+    bool have = false;
+    for (u64 slot = 0x1c0; slot <= 0x1f8; slot += 8) {
+        const u64 obj = mem.Read64(panner + slot);
+        if (obj < 0x2000000000 || obj >= 0x2200000000 || !mem.IsValidVirtualAddressRange(obj, 0x1c0)) {
+            continue;
+        }
+        for (const u64 link : {0xd0ull, 0x1b0ull, 0x1b8ull, 0x168ull}) {
+            const u64 em = mem.Read64(obj + link);
+            if (em < 0x2000000000 || em >= 0x2200000000 ||
+                !mem.IsValidVirtualAddressRange(em + 0x20, 48)) {
+                continue;
+            }
+            std::array<f32, 12> m{};
+            for (u32 i = 0; i < 12; ++i) {
+                m[i] = ReadF32(mem, em + 0x20 + 4 * i);
+            }
+            if (!IsRigid(m)) {
+                continue;
+            }
+            const auto& c = g_camera.m;
+            const std::array<f32, 3> d{m[3] - g_camera.pos[0], m[7] - g_camera.pos[1],
+                                       m[11] - g_camera.pos[2]};
+            const f32 dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (dist > 3000.0f || (have && dist >= out.distance)) {
+                continue;
+            }
+            out.local = {c[0] * d[0] + c[4] * d[1] + c[8] * d[2],
+                         c[1] * d[0] + c[5] * d[1] + c[9] * d[2],
+                         c[2] * d[0] + c[6] * d[1] + c[10] * d[2]};
+            out.distance = dist;
+            out.time = Clock::now();
+            have = true;
+        }
+    }
+    return have;
 }
 
 void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
@@ -221,21 +523,19 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
         ++g_stats.with_3d;
     }
     const u64 list = mem.Read64(s3d + L.sound3d_entries);
-    if (list == 0) {
-        return;
+    u32 count = list ? mem.Read32(list) : 0;
+    const u64 entries = list ? mem.Read64(list + 8) : 0;
+    if (count > 16 || entries == 0) {
+        count = 0; // no usable contributor entries: rely on the fallback below
     }
-    const u32 count = mem.Read32(list);
-    const u64 entries = mem.Read64(list + 8);
-    if (count == 0 || count > 16 || entries == 0) {
-        return;
-    }
-    {
+    if (count != 0) {
         std::scoped_lock lk{g_points_mutex};
         ++g_stats.with_entries;
     }
 
     Point best{};
     bool have = false;
+    Point diag_point{};
     {
         const auto now = Clock::now();
         std::scoped_lock lk{g_points_mutex};
@@ -252,14 +552,41 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
                 best = it->second;
                 have = true;
             }
+            diag_point = it->second;
         }
     }
     if (!have) {
-        return;
+        std::scoped_lock lk{g_points_mutex};
+        if (!FallbackPosition(mem, sound, best)) {
+            if (Clock::now() - g_camera.time < std::chrono::milliseconds(250) &&
+                (++g_stats.misses & 31) == 0 && g_miss_paths.size() < 4096) {
+                ProbeUnpositioned(mem, sound, entries, count);
+            }
+            return;
+        }
+        ++g_stats.fallback;
+        have = true;
     }
     {
         std::scoped_lock lk{g_points_mutex};
         ++g_stats.with_point;
+        // Sample ~1 in 64 positioned sounds for the path search (it reads a lot of memory).
+        if (diag_point.emitter_matrix != 0 && (g_stats.with_point & 63) == 0 &&
+            g_paths.size() < 2048) {
+            FindEmitterPath(mem, sound, diag_point);
+        }
+        const auto now = Clock::now();
+        if (now - g_paths_logged > std::chrono::seconds(10) && !g_paths.empty()) {
+            g_paths_logged = now;
+            std::vector<std::pair<u32, std::string>> top;
+            for (const auto& [path, n] : g_paths) {
+                top.emplace_back(n, path);
+            }
+            std::sort(top.rbegin(), top.rend());
+            for (size_t i = 0; i < top.size() && i < 16; ++i) {
+                LOG_INFO(Kernel_SVC, "TotK spatial path x{}: {}", top[i].first, top[i].second);
+            }
+        }
     }
 
     // Voices of this sound: holder -> sound voice -> intrusive list of channel objects.
@@ -322,10 +649,18 @@ void CallTotkSpatial(Core::System& system, u32 imm) {
         LOG_ERROR(Kernel_SVC, "TotK spatial: svc {:#x} has no layout for this game version", imm);
         return;
     }
-    if ((imm & 1) == 0) {
+    switch (imm) {
+    case 0xE0:
+    case 0xE2:
         HookPoint(system, *layout, ctx);
-    } else {
+        break;
+    case 0xE1:
+    case 0xE3:
         HookSound(system, *layout, ctx);
+        break;
+    case 0xE4:
+        HookListener2(system, Totk100Listener2, ctx);
+        break;
     }
     arm->SetContext(ctx);
 }

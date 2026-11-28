@@ -5,6 +5,8 @@
 
 #include <algorithm>
 
+#include "common/logging.h"
+
 namespace AudioCore::Spatial {
 
 ObjectBus& ObjectBus::Get() {
@@ -17,6 +19,10 @@ void ObjectBus::SetPlacement(u32 voice_id, const Placement& placement) {
     auto& p = placements[voice_id];
     p = placement;
     p.updated = std::chrono::steady_clock::now();
+}
+
+void ObjectBus::CountPlacedVoice(u32 channel_count) {
+    (channel_count == 1 ? placed_mono : placed_multi).fetch_add(1, std::memory_order_relaxed);
 }
 
 void ObjectBus::SetGain(u32 voice_id, f32 gain) {
@@ -75,6 +81,12 @@ void ObjectBus::EndFrame(u32 session_id, u32 sample_count) {
     }
     // Frames with no tagged voices still advance the timeline.
     building.frames = sample_count;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_diag > std::chrono::seconds(5)) {
+        last_diag = now;
+        LOG_INFO(Audio_Sink, "Spatial bus 5s: placed voice-commands mono={} multichannel={}",
+                 placed_mono.exchange(0), placed_multi.exchange(0));
+    }
     {
         std::scoped_lock lk{queue_mutex};
         if (queue.size() >= MaxQueuedPackets) {

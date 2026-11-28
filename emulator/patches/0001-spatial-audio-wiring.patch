@@ -46,7 +46,7 @@ index 9627bf2..67747bf 100644
          LOG_WARNING(Service_Audio, "{}", dump);
          last_dump = dump;
 diff --git a/src/audio_core/renderer/command/command_buffer.cpp b/src/audio_core/renderer/command/command_buffer.cpp
-index ca6a236..cb5ff0e 100644
+index ca6a236..e0bede9 100644
 --- a/src/audio_core/renderer/command/command_buffer.cpp
 +++ b/src/audio_core/renderer/command/command_buffer.cpp
 @@ -18,6 +18,7 @@
@@ -57,10 +57,13 @@ index ca6a236..cb5ff0e 100644
  
  namespace AudioCore::Renderer {
  
-@@ -230,6 +231,10 @@ void CommandBuffer::GenerateVolumeRampCommand(const s32 node_id, VoiceInfo& voic
+@@ -230,6 +231,13 @@ void CommandBuffer::GenerateVolumeRampCommand(const s32 node_id, VoiceInfo& voic
      cmd.prev_volume = voice_info.prev_volume;
      cmd.volume = voice_info.volume;
      cmd.precision = precision;
++    if (Spatial::ObjectBus::Get().IsPlaced(voice_info.node_id)) {
++        Spatial::ObjectBus::Get().CountPlacedVoice(static_cast<u32>(voice_info.channel_count));
++    }
 +    cmd.spatial_voice_id =
 +        voice_info.channel_count == 1 && Spatial::ObjectBus::Get().IsPlaced(voice_info.node_id)
 +            ? voice_info.node_id
