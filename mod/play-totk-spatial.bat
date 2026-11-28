@@ -1,5 +1,7 @@
 @echo off
-rem TotK in Eden with true 3D positions (spatial output on the BEACN Game channel).
+rem TotK Spatial Audio launcher. Put this file next to the patched eden.exe and set the game
+rem path at the bottom (or set TOTK_GAME before running). Output goes to the audio device chosen
+rem in Eden's settings (Audio > Output engine: Spatial).
 rem   F3 in game = cycle bed -> hybrid -> objects -> vanilla (a voice announces each mode).
 rem
 rem   EDEN_SPATIAL_RENDER   bed     = positions panned across 7.1.4 virtual speakers (headphones)
@@ -33,5 +35,12 @@ set EDEN_SPATIAL_HANDBACK=0
 set EDEN_SPATIAL_REAR_SPREAD=0
 set EDEN_SPATIAL_OBJECT_DISTANCE=1
 set EDEN_SPATIAL_REAR_EQ=6
-cd /d C:\Tools\eden\build\bin
-start "" eden.exe -g "B:\1) Games\Suyu\nps\TLoZ - TOTK [Game + 1.1.0]-002.xci"
+if not defined TOTK_GAME set "TOTK_GAME=C:\Games\TotK.xci"
+if exist "%TOTK_GAME%" goto run
+echo Game not found: "%TOTK_GAME%"
+echo Edit TOTK_GAME at the bottom of this file.
+pause
+exit /b 1
+:run
+cd /d "%~dp0"
+start "" eden.exe -g "%TOTK_GAME%"
