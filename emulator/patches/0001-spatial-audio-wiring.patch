@@ -72,39 +72,49 @@ index ca6a236..e0bede9 100644
      GenerateEnd<VolumeRampCommand>(cmd);
  }
 diff --git a/src/audio_core/renderer/command/command_generator.cpp b/src/audio_core/renderer/command/command_generator.cpp
-index 44f2665..64a2806 100644
+index 44f2665..d9b7f80 100644
 --- a/src/audio_core/renderer/command/command_generator.cpp
 +++ b/src/audio_core/renderer/command/command_generator.cpp
-@@ -4,6 +4,9 @@
+@@ -4,6 +4,12 @@
  // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
  // SPDX-License-Identifier: GPL-2.0-or-later
  
++#include <string>
++#include <format>
++#include <chrono>
 +#include <algorithm>
 +#include <cmath>
 +#include <span>
  #include "audio_core/common/audio_renderer_parameter.h"
  #include "audio_core/renderer/behavior/behavior_info.h"
  #include "audio_core/renderer/command/command_buffer.h"
-@@ -17,6 +20,7 @@
+@@ -14,9 +20,12 @@
+ #include "audio_core/renderer/effect/buffer_mixer.h"
+ #include "audio_core/renderer/effect/capture.h"
+ #include "audio_core/renderer/effect/effect_context.h"
++#include "audio_core/renderer/effect/effect_info_base.h"
  #include "audio_core/renderer/effect/light_limiter.h"
  #include "audio_core/renderer/mix/mix_context.h"
  #include "audio_core/renderer/performance/detail_aspect.h"
 +#include "audio_core/spatial/object_bus.h"
++#include "common/logging.h"
  #include "audio_core/renderer/performance/entry_aspect.h"
  #include "audio_core/renderer/sink/device_sink_info.h"
  #include "audio_core/renderer/sink/sink_context.h"
-@@ -234,7 +238,39 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
+@@ -234,7 +243,65 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
  
          voice_info.prev_volume = voice_info.volume;
  
 -        if (voice_info.mix_id == UnusedMixId) {
 +        // The spatial sink renders this voice as an audio object from its tapped dry signal, so
-+        // the game's channel panning is skipped. The overall gain the game asked for (distance
-+        // attenuation, mix levels, pan law) is kept as the object's volume: sqrt(sum of squared
-+        // mix volumes) of the loudest destination. TODO: keep sends to effect submixes (reverb).
++        // the game's dry channel panning is skipped. Sends to effect buses (reverb, delay, the
++        // game's own aux DSP) are kept exactly as the game set them, so the object keeps TotK's
++        // room reverb. The object's volume is the gain the game asked for on its dry bus(es):
++        // sqrt(sum of squared mix volumes) of the loudest dry destination, which preserves
++        // distance attenuation and mix levels.
 +        if (voice_info.channel_count == 1 &&
 +            Spatial::ObjectBus::Get().IsPlaced(voice_info.node_id)) {
-+            f32 power{0.0f};
++            f32 dry_power{0.0f};
 +            const auto sum_sq = [](std::span<const f32> v) {
 +                f32 s{0.0f};
 +                for (const f32 x : v) {
@@ -118,7 +128,22 @@ index 44f2665..64a2806 100644
 +                    auto destination{splitter_context.GetDestinationData(voice_info.splitter_id, i)};
 +                    while (destination != nullptr) {
 +                        if (destination->IsConfigured()) {
-+                            power = std::max(power, sum_sq(destination->GetMixVolume()));
++                            const auto mix_id{destination->GetMixId()};
++                            if (mix_id < mix_context.GetCount() &&
++                                static_cast<s32>(mix_id) != UnusedSplitterId) {
++                                auto mix_info{mix_context.GetInfo(mix_id)};
++                                if (IsEffectBus(*mix_info)) {
++                                    GenerateVoiceMixCommand(
++                                        destination->GetMixVolume(), destination->GetMixVolumePrev(),
++                                        voice_state, mix_info->buffer_offset,
++                                        mix_info->buffer_count,
++                                        render_context.mix_buffer_count + channel,
++                                        voice_info.node_id);
++                                } else {
++                                    dry_power =
++                                        std::max(dry_power, sum_sq(destination->GetMixVolume()));
++                                }
++                            }
 +                            destination->MarkAsNeedToUpdateInternalState();
 +                        }
 +                        i += voice_info.channel_count;
@@ -126,14 +151,97 @@ index 44f2665..64a2806 100644
 +                    }
 +                }
 +            } else {
-+                power = sum_sq(channel_resource.mix_volumes);
++                auto mix_info{mix_context.GetInfo(voice_info.mix_id)};
++                if (IsEffectBus(*mix_info)) {
++                    GenerateVoiceMixCommand(channel_resource.mix_volumes,
++                                            channel_resource.prev_mix_volumes, voice_state,
++                                            mix_info->buffer_offset, mix_info->buffer_count,
++                                            render_context.mix_buffer_count + channel,
++                                            voice_info.node_id);
++                } else {
++                    dry_power = sum_sq(channel_resource.mix_volumes);
++                }
 +                channel_resource.prev_mix_volumes = channel_resource.mix_volumes;
 +            }
-+            Spatial::ObjectBus::Get().SetGain(voice_info.node_id, std::sqrt(power));
++            Spatial::ObjectBus::Get().SetGain(voice_info.node_id, std::sqrt(dry_power));
 +        } else if (voice_info.mix_id == UnusedMixId) {
              if (voice_info.splitter_id != UnusedSplitterId) {
                  auto i{channel};
                  auto destination{splitter_context.GetDestinationData(voice_info.splitter_id, i)};
+@@ -275,7 +342,57 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
+     }
+ }
+ 
++namespace {
++bool IsWetEffect(EffectInfoBase::Type t) {
++    using T = EffectInfoBase::Type;
++    return t == T::Aux || t == T::Delay || t == T::Reverb || t == T::I3dl2Reverb;
++}
++} // namespace
++
++bool CommandGenerator::IsEffectBus(MixInfo& mix_info) {
++    for (s32 i = 0; i < mix_info.effect_count; ++i) {
++        const s32 index = mix_info.effect_order_buffer[i];
++        if (index < 0) {
++            continue;
++        }
++        auto& effect = effect_context.GetInfo(static_cast<u32>(index));
++        // A send bus keeps its role when its effect is toggled off (TotK enables them per area).
++        if (IsWetEffect(effect.GetType())) {
++            return true;
++        }
++    }
++    return false;
++}
++
++void CommandGenerator::LogMixGraphOccasionally() {
++    static auto last = std::chrono::steady_clock::time_point{};
++    const auto now = std::chrono::steady_clock::now();
++    if (now - last < std::chrono::seconds(20)) {
++        return;
++    }
++    last = now;
++    for (s32 m = 0; m < static_cast<s32>(mix_context.GetCount()); ++m) {
++        auto* mix = mix_context.GetInfo(m);
++        if (mix == nullptr || !mix->in_use) {
++            continue;
++        }
++        std::string fx;
++        for (s32 i = 0; i < mix->effect_count; ++i) {
++            const s32 index = mix->effect_order_buffer[i];
++            if (index < 0) {
++                continue;
++            }
++            auto& e = effect_context.GetInfo(static_cast<u32>(index));
++            fx += std::format("{}{} ", static_cast<u32>(e.GetType()), e.IsEnabled() ? "" : "(off)");
++        }
++        LOG_INFO(Service_Audio, "Spatial mix graph: mix {} buffers={} dst={} effects=[{}] -> {}",
++                 mix->mix_id, mix->buffer_count, mix->dst_mix_id, fx,
++                 IsEffectBus(*mix) ? "WET (kept for objects)" : "dry (replaced by object)");
++    }
++}
++
+ void CommandGenerator::GenerateVoiceCommands() {
++    LogMixGraphOccasionally();
+     const auto voice_count{voice_context.GetCount()};
+ 
+     for (u32 i = 0; i < voice_count; i++) {
+diff --git a/src/audio_core/renderer/command/command_generator.h b/src/audio_core/renderer/command/command_generator.h
+index b74ad52..d7c5421 100644
+--- a/src/audio_core/renderer/command/command_generator.h
++++ b/src/audio_core/renderer/command/command_generator.h
+@@ -340,6 +340,11 @@ private:
+     MixContext& mix_context;
+     /// Used for generating effects
+     EffectContext& effect_context;
++
++    /// Spatial audio: does this mix carry a send effect (reverb, delay, aux DSP)?
++    bool IsEffectBus(MixInfo& mix_info);
++    /// Spatial audio: log TotK's mix graph and how each bus is treated for objects.
++    void LogMixGraphOccasionally();
+     /// Used for generating sinks
+     SinkContext& sink_context;
+     /// Used for generating submixes
 diff --git a/src/audio_core/renderer/command/mix/volume_ramp.cpp b/src/audio_core/renderer/command/mix/volume_ramp.cpp
 index 6a585cc..6527682 100644
 --- a/src/audio_core/renderer/command/mix/volume_ramp.cpp

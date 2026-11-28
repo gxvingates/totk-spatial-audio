@@ -223,3 +223,27 @@ simultaneous Atmos objects. The rest stay on TotK's own 5.1 pan, probably shape/
 points take another path. Next target.
 
 Demo switches: `EDEN_SPATIAL_SOLO=1` (mute the bed) and `EDEN_SPATIAL_HEIGHT=n` (scale elevation).
+
+## 6. Positioning coverage and reverb (implemented)
+
+- **Listener-2-only sounds** (blacksmith, impacts, broom, many one-shots) never reach the point
+  hook. They are positioned from the transform they follow (`sound+0x168`, a 3x4 world matrix),
+  placed relative to the cached camera. Transforms more than 100 m away are zone anchors, not
+  emitters, so those sounds stay in TotK's own surround spread. Measured: 97–100% of sounds with
+  position data become objects, 8–15 at once.
+- **Object distance** is capped at 10 m with exact direction; volume already carries TotK's
+  attenuation.
+- **Reverb:** TotK 1.1.0 mix graph (logged by `LogMixGraphOccasionally`):
+
+  | Mix | Ch | Effects | Dst | Role |
+  |---|---|---|---|---|
+  | 0 | 6 | LightLimiter | out | master |
+  | 1 | 2 | – | 0 | stereo (music/UI) |
+  | 3 | 6 | – | 0 | dry 3D bus |
+  | 4 | 6 | I3dl2Reverb, Aux | 8 | reverb send |
+  | 5, 6, 7 | 6 | Aux (7 toggled per area) | 8 | effect sends |
+  | 8 | 6 | – | 0 | effect return |
+
+  For object voices, sends to buses carrying Aux/Delay/Reverb/I3dl2Reverb (enabled or not) are
+  kept exactly as the game set them. Only the dry bus is replaced by the object, whose volume is
+  the dry destination's `sqrt(sum gain^2)`.
