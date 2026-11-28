@@ -2211,10 +2211,10 @@ index c7141fd..9460d7e 100644
      std::array<uint64_t, 8> args;
 diff --git a/src/core/hle/kernel/svc/svc_totk_spatial.cpp b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
 new file mode 100644
-index 0000000..03e95e4
+index 0000000..1c6c50c
 --- /dev/null
 +++ b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
-@@ -0,0 +1,899 @@
+@@ -0,0 +1,904 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -2975,10 +2975,11 @@ index 0000000..03e95e4
 +                std::max(0.0f, 1.0f - placement.object_share * placement.object_share));
 +        }
 +    }
++    bool hand_back = false;
 +    // Direction-jump watch. Some ambience (leaves, grass) is placed from emitter points that hop
 +    // around the listener as you move; positioned exactly, it whips from side to side. A sound
-+    // whose direction jumps by more than 60 degrees three times within 2 s is handed back to
-+    // TotK's own pan for 3 s (vanilla renders those as a wide, steady spread).
++    // whose direction jumps by more than 60 degrees three times within 2 s is left unplaced (exactly
++    // vanilla) for 30 s, refreshed while it keeps jumping.
 +    // EDEN_SPATIAL_HANDBACK=0 disables the hand-back (jumps are still logged).
 +    {
 +        static const bool handback_on = [] {
@@ -2998,7 +2999,7 @@ index 0000000..03e95e4
 +            j.recent[j.ri++ % j.recent.size()] = now;
 +            const auto oldest = *std::min_element(j.recent.begin(), j.recent.end());
 +            if (now - oldest < std::chrono::seconds(2)) {
-+                j.handback_until = now + std::chrono::seconds(3);
++                j.handback_until = now + std::chrono::seconds(30);
 +            }
 +        }
 +        j.dir = dir;
@@ -3010,8 +3011,7 @@ index 0000000..03e95e4
 +        j.fallback = via_fallback;
 +        j.width = width_seen;
 +        if (handback_on && now < j.handback_until) {
-+            placement.object_share = 0.0f;
-+            placement.bed_share = 1.0f;
++            hand_back = true;
 +            ++j.handed_back;
 +        }
 +        if (now - g_jumpy_logged > std::chrono::seconds(5)) {
@@ -3076,9 +3076,14 @@ index 0000000..03e95e4
 +                std::scoped_lock lk{g_points_mutex};
 +                ++g_stats.voices;
 +            }
-+            auto voice_placement = placement;
-+            voice_placement.serial = serial;
-+            bus.SetPlacement(node_id, voice_placement);
++            if (hand_back) {
++                // Not placed at all: the voice plays exactly as in vanilla.
++                bus.ClearPlacement(node_id);
++            } else {
++                auto voice_placement = placement;
++                voice_placement.serial = serial;
++                bus.SetPlacement(node_id, voice_placement);
++            }
 +        }
 +        node = mem.Read64(node + 8);
 +    }

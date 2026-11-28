@@ -758,10 +758,11 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
                 std::max(0.0f, 1.0f - placement.object_share * placement.object_share));
         }
     }
+    bool hand_back = false;
     // Direction-jump watch. Some ambience (leaves, grass) is placed from emitter points that hop
     // around the listener as you move; positioned exactly, it whips from side to side. A sound
-    // whose direction jumps by more than 60 degrees three times within 2 s is handed back to
-    // TotK's own pan for 3 s (vanilla renders those as a wide, steady spread).
+    // whose direction jumps by more than 60 degrees three times within 2 s is left unplaced (exactly
+    // vanilla) for 30 s, refreshed while it keeps jumping.
     // EDEN_SPATIAL_HANDBACK=0 disables the hand-back (jumps are still logged).
     {
         static const bool handback_on = [] {
@@ -781,7 +782,7 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
             j.recent[j.ri++ % j.recent.size()] = now;
             const auto oldest = *std::min_element(j.recent.begin(), j.recent.end());
             if (now - oldest < std::chrono::seconds(2)) {
-                j.handback_until = now + std::chrono::seconds(3);
+                j.handback_until = now + std::chrono::seconds(30);
             }
         }
         j.dir = dir;
@@ -793,8 +794,7 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
         j.fallback = via_fallback;
         j.width = width_seen;
         if (handback_on && now < j.handback_until) {
-            placement.object_share = 0.0f;
-            placement.bed_share = 1.0f;
+            hand_back = true;
             ++j.handed_back;
         }
         if (now - g_jumpy_logged > std::chrono::seconds(5)) {
@@ -859,9 +859,14 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
                 std::scoped_lock lk{g_points_mutex};
                 ++g_stats.voices;
             }
-            auto voice_placement = placement;
-            voice_placement.serial = serial;
-            bus.SetPlacement(node_id, voice_placement);
+            if (hand_back) {
+                // Not placed at all: the voice plays exactly as in vanilla.
+                bus.ClearPlacement(node_id);
+            } else {
+                auto voice_placement = placement;
+                voice_placement.serial = serial;
+                bus.SetPlacement(node_id, voice_placement);
+            }
         }
         node = mem.Read64(node + 8);
     }
