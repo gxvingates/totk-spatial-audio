@@ -4,6 +4,7 @@ rem   F3 in game = A/B toggle (high beep = spatial ON, low beep = vanilla mix).
 rem
 rem   EDEN_SPATIAL_RENDER   bed     = positions panned across 7.1.4 virtual speakers (headphones)
 rem                         objects = each sound sent as its own Atmos/DTS:X object
+rem                         hybrid  = point sources as objects, wide/ambient sounds in the bed
 rem   EDEN_SPATIAL_OBJECT_DB          volume trim for positioned sounds, dB
 rem   EDEN_SPATIAL_HEIGHT_CROSSOVER   elevation (deg) at which a sound is fully in the overhead
 rem                                   speakers: 45 = standard, lower = more height content

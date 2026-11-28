@@ -270,10 +270,13 @@ public:
         //                                    (best on headphones); objects: dynamic objects
         if (const char* m = std::getenv("EDEN_SPATIAL_RENDER")) {
             bed_mode = std::string_view{m} == "bed";
+            hybrid_mode = std::string_view{m} == "hybrid";
         }
         if (owns_objects) {
             LOG_INFO(Audio_Sink, "Spatial: render mode {}",
-                     bed_mode ? "bed (true positions panned into 7.1.4)" : "dynamic objects");
+                     bed_mode      ? "bed (true positions panned into 7.1.4)"
+                     : hybrid_mode ? "hybrid (point sources as objects, wide sounds in the bed)"
+                                   : "dynamic objects");
         }
         //   EDEN_SPATIAL_OBJECT_DISTANCE=m  fixed object distance in meters (direction exact)
         if (const char* d = std::getenv("EDEN_SPATIAL_OBJECT_DISTANCE")) {
@@ -582,15 +585,42 @@ private:
         f32 priority;
         std::vector<f32> samples;
         f32 spread{0.0f};
+        bool diffuse{false};
     };
 
     /// Glides each sound's direction toward its latest position (~40 ms time constant) so
     /// position updates that arrive in steps never snap. New sounds start at their position.
-    Spatial::Position Smooth(u64 key, const Spatial::Position& target) {
-        auto [it, fresh] = smoothed.try_emplace(key, SmoothState{target, pass_counter});
+    Spatial::Position Smooth(u64 key, const Spatial::Position& target, f32& unstable) {
+        const auto unit = [](const Spatial::Position& v) {
+            const f32 l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            return l > 1e-4f ? Spatial::Position{v[0] / l, v[1] / l, v[2] / l}
+                             : Spatial::Position{0.0f, 0.0f, -1.0f};
+        };
+        auto [it, fresh] = smoothed.try_emplace(key, SmoothState{target, pass_counter, unit(target)});
         auto& st = it->second;
         st.last_pass = pass_counter;
         if (fresh) {
+            unstable = 0.0f;
+            return target;
+        }
+        // Direction stability: the length of the averaged unit direction stays near 1 for a
+        // steady source (even while the camera turns) and collapses when the direction keeps
+        // jumping around the listener, as some ambience emitters do. Unstable sounds are spread
+        // around the listener instead of being thrown from side to side.
+        const auto u = unit(target);
+        for (int i = 0; i < 3; ++i) {
+            st.avg_dir[i] += (u[i] - st.avg_dir[i]) * 0.035f;
+        }
+        const f32 r = std::sqrt(st.avg_dir[0] * st.avg_dir[0] + st.avg_dir[1] * st.avg_dir[1] +
+                                st.avg_dir[2] * st.avg_dir[2]);
+        const f32 want = std::clamp((0.85f - r) / 0.4f, 0.0f, 1.0f);
+        st.unstable += (want - st.unstable) * (want > st.unstable ? 0.2f : 0.02f);
+        unstable = st.unstable;
+        // A jump of more than ~60 degrees is a different emitter taking over, not motion: cut
+        // over (the gain ramp makes it a 10 ms crossfade) instead of sweeping across the head.
+        const auto cur = unit(st.pos);
+        if (cur[0] * u[0] + cur[1] * u[1] + cur[2] * u[2] < 0.5f) {
+            st.pos = target;
             return target;
         }
         constexpr f32 alpha = 0.22f; // per 10 ms pass
@@ -605,6 +635,7 @@ private:
         // Forget smoothing state for sounds not seen for ~1 s.
         if ((pass_counter & 127) == 0) {
             std::erase_if(smoothed, [&](const auto& kv) { return pass_counter - kv.second.last_pass > 100; });
+            std::erase_if(last_gains, [&](const auto& kv) { return !smoothed.contains(kv.first); });
             std::erase_if(decorrelators, [&](const auto& kv) {
                 return !smoothed.contains(kv.first) && !objects.contains(kv.first);
             });
@@ -619,16 +650,17 @@ private:
                 if (b.samples.size() < frames) {
                     return;
                 }
-                Spatial::Position pos = Smooth(b.key, b.position);
+                f32 unstable = 0.0f;
+                Spatial::Position pos = Smooth(b.key, b.position, unstable);
                 pos[1] *= height_scale;
                 // Direction is what the renderer needs; TotK's own distance attenuation is
                 // already in the object's volume. Place every object at a fixed distance with its
                 // exact direction so the endpoint renderer does not attenuate it a second time.
                 const f32 len = std::sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]);
                 // Near field: blend from pointing to surrounding as the sound reaches the listener.
-                const f32 spread = (near_radius > 0.0f && len < near_radius)
-                                       ? 1.0f - len / near_radius
-                                       : 0.0f;
+                const f32 spread = std::max(unstable, (near_radius > 0.0f && len < near_radius)
+                                                          ? 1.0f - len / near_radius
+                                                          : 0.0f);
                 if (rear_width > 0.0f && len > 1e-3f && pos[2] > 0.0f) {
                     // Rear hemisphere: d = degrees off dead-behind, warped d' = 90 (d/90)^k.
                     const f32 hz = std::sqrt(pos[0] * pos[0] + pos[2] * pos[2]);
@@ -649,7 +681,7 @@ private:
                 }
                 pending.push_back(Pending{b.key, pos, b.volume, b.priority,
                                           {b.samples.begin(), b.samples.begin() + frames},
-                                          spread});
+                                          spread, b.diffuse || spread > 0.3f});
             });
         }
 
@@ -667,8 +699,11 @@ private:
         // Bed mode: every positioned sound is panned by its true direction (elevation included)
         // across the 7.1.4 static channels instead of becoming a dynamic object. The endpoint
         // renders those channels like any speaker bed (smooth headphone virtualisation).
-        if (bed_mode) {
+        if (bed_mode || hybrid_mode) {
             for (auto& p : pending) {
+                if (hybrid_mode && !p.diffuse) {
+                    continue;
+                }
                 if (const u32 copy = static_cast<u32>(p.key >> 60) & 3; copy != 0) {
                     auto dit = decorrelators.find(p.key);
                     if (dit == decorrelators.end()) {
@@ -678,7 +713,11 @@ private:
                 }
                 PanToStatics(p, frames);
             }
-            pending.clear();
+            if (hybrid_mode) {
+                std::erase_if(pending, [](const Pending& p) { return p.diffuse; });
+            } else {
+                pending.clear();
+            }
         }
 
         for (const auto& p : pending) {
@@ -798,14 +837,23 @@ private:
         }
 
         const f32 vol = std::max(p.volume * object_gain, 0.0f);
+        auto [lg, fresh] = last_gains.try_emplace(p.key);
+        // Same sound panned last pass: ramp from its gains. Back after a gap: fade in from 0.
+        const bool resume = !fresh && lg->second.pass + 1 != pass_counter;
+        lg->second.pass = pass_counter;
+        auto& prev = lg->second.g;
+        const f32 inv = 1.0f / static_cast<f32>(std::max<u32>(frames, 1));
         for (std::size_t i = 0; i < gains.size(); ++i) {
             const f32 g = gains[i] * vol;
-            if (g < 1e-4f) {
+            const f32 g0 = fresh ? g : resume ? 0.0f : prev[i];
+            prev[i] = g;
+            if (g < 1e-5f && g0 < 1e-5f) {
                 continue;
             }
             f32* mix = &overflow_mix[i * frames];
+            const f32 step = (g - g0) * inv;
             for (u32 n = 0; n < frames; ++n) {
-                mix[n] += g * p.samples[n];
+                mix[n] += (g0 + step * static_cast<f32>(n + 1)) * p.samples[n];
             }
         }
     }
@@ -870,7 +918,16 @@ private:
     struct SmoothState {
         Spatial::Position pos;
         u64 last_pass;
+        Spatial::Position avg_dir{}; // ~300 ms average of the unit direction
+        f32 unstable{0.0f};          // 0 steady .. 1 direction jumping around
     };
+    /// Per-key speaker gains of the previous pass, ramped across each block so gain changes
+    /// (including direction cut-overs) never click.
+    struct LastGains {
+        std::array<f32, OverflowSpeakers.size()> g{};
+        u64 pass{};
+    };
+    std::unordered_map<u64, LastGains> last_gains;
     std::unordered_map<u64, SmoothState> smoothed;
     u64 pass_counter{};
     std::unordered_map<u64, RearCompensation> rear_eq;
@@ -883,6 +940,7 @@ private:
     bool solo_objects{false};
     f32 object_gain{1.0f};
     bool bed_mode{false};
+    bool hybrid_mode{false};
     f32 object_distance{DefaultObjectDistance};
     f32 rear_eq_db{0.0f};
     bool f3_was_down{false};

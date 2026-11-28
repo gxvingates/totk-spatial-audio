@@ -17,7 +17,70 @@ ObjectBus& ObjectBus::Get() {
 void ObjectBus::SetPlacement(u32 voice_id, const Placement& placement) {
     std::unique_lock lk{placement_mutex};
     auto& p = placements[voice_id];
-    p = placement;
+    Placement next = placement;
+    // Keep each emitter point in the same slot from update to update. Slot k becomes object key
+    // ^ (k << 60), so if the game's nearest-points set reshuffles (ambience emitters entering and
+    // leaving as you walk) a slot must not jump to a far-away point: that reads as a fast pan.
+    if (p.serial == placement.serial && placement.count > 1 && p.count > 0) {
+        std::array<Position, MaxPlacementPoints> old_pts = p.points;
+        std::array<bool, MaxPlacementPoints> old_live{};
+        if (p.count == 1) {
+            old_pts[0] = p.position;
+            old_live[0] = true;
+        } else {
+            for (u32 j = 0; j < p.count && j < MaxPlacementPoints; ++j) {
+                old_live[j] = p.weights[j] > 0.0f;
+            }
+        }
+        std::array<int, MaxPlacementPoints> slot_of{-1, -1, -1, -1};
+        std::array<bool, MaxPlacementPoints> taken{};
+        const auto d2 = [](const Position& a, const Position& b) {
+            const f32 x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+            return x * x + y * y + z * z;
+        };
+        // Greedy nearest matching of new points to live old slots (within 3 m).
+        for (u32 pass = 0; pass < MaxPlacementPoints; ++pass) {
+            f32 best = 9.0f;
+            int bi = -1, bj = -1;
+            for (u32 i = 0; i < placement.count; ++i) {
+                if (slot_of[i] >= 0) continue;
+                for (u32 j = 0; j < MaxPlacementPoints; ++j) {
+                    if (!old_live[j] || taken[j]) continue;
+                    if (const f32 d = d2(placement.points[i], old_pts[j]); d < best) {
+                        best = d;
+                        bi = static_cast<int>(i);
+                        bj = static_cast<int>(j);
+                    }
+                }
+            }
+            if (bi < 0) break;
+            slot_of[bi] = bj;
+            taken[bj] = true;
+        }
+        // Unmatched points prefer slots nobody used last update, then any free slot.
+        for (u32 i = 0; i < placement.count; ++i) {
+            if (slot_of[i] >= 0) continue;
+            for (int pref = 0; pref < 2 && slot_of[i] < 0; ++pref) {
+                for (u32 j = 0; j < MaxPlacementPoints; ++j) {
+                    if (!taken[j] && (pref == 1 || !old_live[j])) {
+                        slot_of[i] = static_cast<int>(j);
+                        taken[j] = true;
+                        break;
+                    }
+                }
+            }
+        }
+        next.points = {};
+        next.weights = {};
+        next.count = 0;
+        for (u32 i = 0; i < placement.count; ++i) {
+            const u32 j = static_cast<u32>(slot_of[i]);
+            next.points[j] = placement.points[i];
+            next.weights[j] = placement.weights[i];
+            next.count = std::max(next.count, j + 1);
+        }
+    }
+    p = next;
     p.updated = std::chrono::steady_clock::now();
 }
 
@@ -169,17 +232,22 @@ void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
                 .volume = placement.volume,
                 .priority = placement.priority,
                 .samples = scratch[key],
+                .diffuse = placement.object_share < 0.99f,
             });
             continue;
         }
         // Multi-point sound: one object per emitter point, sharing the voice's audio.
         for (u32 k = 0; k < placement.count && k < MaxPlacementPoints; ++k) {
+            if (placement.weights[k] <= 0.0f) {
+                continue; // slot kept free for stable point-to-object mapping
+            }
             emit(ObjectBlock{
                 .key = key ^ (static_cast<u64>(k) << 60),
                 .position = placement.points[k],
                 .volume = placement.volume * placement.weights[k],
                 .priority = placement.priority,
                 .samples = scratch[key],
+                .diffuse = true,
             });
         }
     }

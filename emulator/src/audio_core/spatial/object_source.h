@@ -27,6 +27,9 @@ struct ObjectBlock {
     f32 priority;
     /// Exactly `frames` mono float samples, valid until the visitor returns.
     std::span<const f32> samples;
+    /// Wide or multi-point sound (waterfall, ambience bed): hybrid rendering keeps these in the
+    /// speaker bed and sends only point sources as dynamic objects.
+    bool diffuse{false};
 };
 
 /// Supplies positional audio to the spatial sink. Called on the sink's render
