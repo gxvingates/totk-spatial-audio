@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <numbers>
 #include <thread>
+#include <string_view>
 #include <unordered_map>
 
 #ifndef NOMINMAX
@@ -264,6 +265,15 @@ public:
         solo_objects = std::getenv("EDEN_SPATIAL_SOLO") != nullptr;
         if (const char* h = std::getenv("EDEN_SPATIAL_HEIGHT")) {
             height_scale = std::clamp(static_cast<f32>(std::atof(h)), 0.0f, 20.0f);
+        }
+        //   EDEN_SPATIAL_RENDER=bed|objects  bed: pan true positions into the 7.1.4 channel bed
+        //                                    (best on headphones); objects: dynamic objects
+        if (const char* m = std::getenv("EDEN_SPATIAL_RENDER")) {
+            bed_mode = std::string_view{m} == "bed";
+        }
+        if (owns_objects) {
+            LOG_INFO(Audio_Sink, "Spatial: render mode {}",
+                     bed_mode ? "bed (true positions panned into 7.1.4)" : "dynamic objects");
         }
         //   EDEN_SPATIAL_OBJECT_DISTANCE=m  fixed object distance in meters (direction exact)
         if (const char* d = std::getenv("EDEN_SPATIAL_OBJECT_DISTANCE")) {
@@ -586,6 +596,16 @@ private:
             obj.seen = false;
         }
 
+        // Bed mode: every positioned sound is panned by its true direction (elevation included)
+        // across the 7.1.4 static channels instead of becoming a dynamic object. The endpoint
+        // renders those channels like any speaker bed (smooth headphone virtualisation).
+        if (bed_mode) {
+            for (const auto& p : pending) {
+                PanToStatics(p, frames);
+            }
+            pending.clear();
+        }
+
         for (const auto& p : pending) {
             auto it = objects.find(p.key);
             if (it == objects.end() && dynamic_available > 0) {
@@ -746,6 +766,7 @@ private:
     HANDLE event{};
     bool solo_objects{false};
     f32 object_gain{1.0f};
+    bool bed_mode{false};
     f32 object_distance{DefaultObjectDistance};
     f32 rear_eq_db{0.0f};
     bool f3_was_down{false};
