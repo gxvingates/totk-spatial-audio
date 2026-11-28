@@ -39,7 +39,7 @@ using Microsoft::WRL::ComPtr;
 
 constexpr u32 SampleRate = 48000;
 constexpr u32 BedChannels = 6; // Switch layout: FL FR C LFE BL BR
-constexpr f32 MaxObjectDistance = 10.0f; // meters
+constexpr f32 ObjectDistance = 1.0f; // meters
 
 std::atomic<Spatial::ObjectSource*> g_object_source{nullptr};
 
@@ -163,6 +163,14 @@ public:
         solo_objects = std::getenv("EDEN_SPATIAL_SOLO") != nullptr;
         if (const char* h = std::getenv("EDEN_SPATIAL_HEIGHT")) {
             height_scale = std::clamp(static_cast<f32>(std::atof(h)), 0.0f, 20.0f);
+        }
+        //   EDEN_SPATIAL_OBJECT_DB=n  trim applied to every object's volume, in dB
+        if (const char* g = std::getenv("EDEN_SPATIAL_OBJECT_DB")) {
+            const f32 db = std::clamp(static_cast<f32>(std::atof(g)), -24.0f, 12.0f);
+            object_gain = std::pow(10.0f, db / 20.0f);
+            if (owns_objects) {
+                LOG_INFO(Audio_Sink, "Spatial: object gain trim {:+.1f} dB", db);
+            }
         }
         if (owns_objects && (solo_objects || height_scale != 1.0f)) {
             LOG_INFO(Audio_Sink, "Spatial: demo mode, solo objects={} height x{}", solo_objects,
@@ -436,13 +444,15 @@ private:
                 }
                 Spatial::Position pos = b.position;
                 pos[1] *= height_scale;
-                // Direction is what the renderer needs; the game's own attenuation is already in
-                // the object's volume. Keep the exact direction but cap the distance so far-away
-                // anchors are not attenuated or pushed out of range by the endpoint renderer.
+                // Direction is what the renderer needs; TotK's own distance attenuation is
+                // already in the object's volume. Place every object at a fixed distance with its
+                // exact direction so the endpoint renderer does not attenuate it a second time.
                 const f32 len = std::sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]);
-                if (len > MaxObjectDistance) {
-                    const f32 k = MaxObjectDistance / len;
+                if (len > 1e-3f) {
+                    const f32 k = ObjectDistance / len;
                     pos = {pos[0] * k, pos[1] * k, pos[2] * k};
+                } else {
+                    pos = {0.0f, 0.0f, -ObjectDistance};
                 }
                 pending.push_back(Pending{b.key, pos, b.volume, b.priority,
                                           {b.samples.begin(), b.samples.begin() + frames}});
@@ -476,9 +486,14 @@ private:
             it->second.seen = true;
             ISpatialAudioObject* obj = it->second.object.Get();
             obj->SetPosition(p.position[0], p.position[1], p.position[2]);
-            obj->SetVolume(std::clamp(p.volume, 0.0f, 1.0f));
+            // SetVolume is limited to 0..1; any boost beyond that is applied to the samples.
+            const f32 v = std::max(p.volume * object_gain, 0.0f);
+            obj->SetVolume(std::min(v, 1.0f));
             if (f32* out = GetObjectBuffer(obj, frames)) {
-                std::copy_n(p.samples.data(), frames, out);
+                const f32 boost = std::max(v, 1.0f);
+                for (u32 n = 0; n < frames; ++n) {
+                    out[n] = p.samples[n] * boost;
+                }
             }
         }
 
@@ -518,7 +533,7 @@ private:
         if (power <= 0.0f) {
             return;
         }
-        const f32 norm = std::clamp(p.volume, 0.0f, 1.0f) / std::sqrt(power);
+        const f32 norm = std::max(p.volume * object_gain, 0.0f) / std::sqrt(power);
         for (std::size_t i = 0; i < gains.size(); ++i) {
             const f32 g = gains[i] * norm;
             if (g < 1e-4f) {
@@ -594,6 +609,7 @@ private:
     WAVEFORMATEX format{};
     HANDLE event{};
     bool solo_objects{false};
+    f32 object_gain{1.0f};
     bool f3_was_down{false};
     f32 cue_freq{0.0f};
     f32 cue_phase{0.0f};

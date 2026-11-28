@@ -78,7 +78,7 @@ index ca6a236..e0bede9 100644
      GenerateEnd<VolumeRampCommand>(cmd);
  }
 diff --git a/src/audio_core/renderer/command/command_generator.cpp b/src/audio_core/renderer/command/command_generator.cpp
-index 44f2665..7751cd8 100644
+index 44f2665..7b4a27c 100644
 --- a/src/audio_core/renderer/command/command_generator.cpp
 +++ b/src/audio_core/renderer/command/command_generator.cpp
 @@ -4,6 +4,12 @@
@@ -107,7 +107,7 @@ index 44f2665..7751cd8 100644
  #include "audio_core/renderer/performance/entry_aspect.h"
  #include "audio_core/renderer/sink/device_sink_info.h"
  #include "audio_core/renderer/sink/sink_context.h"
-@@ -234,7 +243,70 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
+@@ -234,7 +243,76 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
  
          voice_info.prev_volume = voice_info.volume;
  
@@ -121,6 +121,7 @@ index 44f2665..7751cd8 100644
 +        if (voice_info.channel_count == 1 &&
 +            Spatial::ObjectBus::Get().IsPlaced(voice_info.node_id)) {
 +            f32 dry_power{0.0f};
++            MixInfo* dry_mix{nullptr};
 +            u32 n_dry{0};
 +            u32 n_wet{0};
 +            const auto sum_sq = [](std::span<const f32> v) {
@@ -150,8 +151,11 @@ index 44f2665..7751cd8 100644
 +                                        voice_info.node_id);
 +                                } else {
 +                                    ++n_dry;
-+                                    dry_power =
-+                                        std::max(dry_power, sum_sq(destination->GetMixVolume()));
++                                    const f32 p = sum_sq(destination->GetMixVolume());
++                                    if (p >= dry_power) {
++                                        dry_power = p;
++                                        dry_mix = mix_info;
++                                    }
 +                                }
 +                            }
 +                            destination->MarkAsNeedToUpdateInternalState();
@@ -170,16 +174,18 @@ index 44f2665..7751cd8 100644
 +                                            voice_info.node_id);
 +                } else {
 +                    dry_power = sum_sq(channel_resource.mix_volumes);
++                    dry_mix = mix_info;
 +                }
 +                channel_resource.prev_mix_volumes = channel_resource.mix_volumes;
 +            }
-+            Spatial::ObjectBus::Get().SetGain(voice_info.node_id, std::sqrt(dry_power));
++            Spatial::ObjectBus::Get().SetGain(voice_info.node_id,
++                                              std::sqrt(dry_power) * DryChainGain(dry_mix));
 +            Spatial::ObjectBus::Get().CountSends(n_dry, n_wet);
 +        } else if (voice_info.mix_id == UnusedMixId) {
              if (voice_info.splitter_id != UnusedSplitterId) {
                  auto i{channel};
                  auto destination{splitter_context.GetDestinationData(voice_info.splitter_id, i)};
-@@ -275,7 +347,57 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
+@@ -275,7 +353,81 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
      }
  }
  
@@ -205,6 +211,28 @@ index 44f2665..7751cd8 100644
 +    return false;
 +}
 +
++f32 CommandGenerator::DryChainGain(MixInfo* mix) {
++    // Gain the dry bus chain applies after the voice: each bus's volume times its power transfer
++    // into the next bus (mix_volumes), down to and including the final mix's volume.
++    f32 gain{1.0f};
++    for (int hop = 0; hop < 4 && mix != nullptr; ++hop) {
++        gain *= mix->volume;
++        if (mix->mix_id == FinalMixId || mix->dst_mix_id == UnusedMixId) {
++            break;
++        }
++        const s32 n = std::max<s32>(mix->buffer_count, 1);
++        f32 power{0.0f};
++        for (s32 i = 0; i < n; ++i) {
++            for (s32 j = 0; j < static_cast<s32>(MaxMixBuffers); ++j) {
++                power += mix->mix_volumes[i][j] * mix->mix_volumes[i][j];
++            }
++        }
++        gain *= std::sqrt(power / static_cast<f32>(n));
++        mix = mix_context.GetInfo(mix->dst_mix_id);
++    }
++    return gain;
++}
++
 +void CommandGenerator::LogMixGraphOccasionally() {
 +    static auto last = std::chrono::steady_clock::time_point{};
 +    const auto now = std::chrono::steady_clock::now();
@@ -226,8 +254,10 @@ index 44f2665..7751cd8 100644
 +            auto& e = effect_context.GetInfo(static_cast<u32>(index));
 +            fx += std::format("{}{} ", static_cast<u32>(e.GetType()), e.IsEnabled() ? "" : "(off)");
 +        }
-+        LOG_INFO(Service_Audio, "Spatial mix graph: mix {} buffers={} dst={} effects=[{}] -> {}",
-+                 mix->mix_id, mix->buffer_count, mix->dst_mix_id, fx,
++        LOG_INFO(Service_Audio,
++                 "Spatial mix graph: mix {} buffers={} dst={} volume={:.3f} chain-gain={:.3f} "
++                 "effects=[{}] -> {}",
++                 mix->mix_id, mix->buffer_count, mix->dst_mix_id, mix->volume, DryChainGain(mix), fx,
 +                 IsEffectBus(*mix) ? "WET (kept for objects)" : "dry (replaced by object)");
 +    }
 +}
@@ -238,16 +268,18 @@ index 44f2665..7751cd8 100644
  
      for (u32 i = 0; i < voice_count; i++) {
 diff --git a/src/audio_core/renderer/command/command_generator.h b/src/audio_core/renderer/command/command_generator.h
-index b74ad52..d7c5421 100644
+index b74ad52..c9793ad 100644
 --- a/src/audio_core/renderer/command/command_generator.h
 +++ b/src/audio_core/renderer/command/command_generator.h
-@@ -340,6 +340,11 @@ private:
+@@ -340,6 +340,13 @@ private:
      MixContext& mix_context;
      /// Used for generating effects
      EffectContext& effect_context;
 +
 +    /// Spatial audio: does this mix carry a send effect (reverb, delay, aux DSP)?
 +    bool IsEffectBus(MixInfo& mix_info);
++    /// Spatial audio: gain the dry bus chain applies after the voice (bus volumes and transfers).
++    f32 DryChainGain(MixInfo* mix);
 +    /// Spatial audio: log TotK's mix graph and how each bus is treated for objects.
 +    void LogMixGraphOccasionally();
      /// Used for generating sinks
