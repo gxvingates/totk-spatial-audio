@@ -195,8 +195,11 @@ struct JumpWatch {
     bool fallback{};
     bool vanilla{};            // left to the game's own mix for the rest of the sound's life
     const char* reason{"no"};
+    Clock::time_point bins_logged{};
 };
+u32 g_bin_lines{};
 std::unordered_map<u64, JumpWatch> g_jumpy;
+Clock::time_point g_camera_cut{};
 Clock::time_point g_jumpy_logged{};
 
 void MaybeLogStats() {
@@ -769,16 +772,37 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
     {
         static const bool handback_on = [] {
             const char* v = std::getenv("EDEN_SPATIAL_HANDBACK");
-            return !(v && v[0] == '0');
+            return v && v[0] == '1'; // off by default: behaviour-based guessing misfires
         }();
         const auto now = Clock::now();
-        const auto& q = best.local;
-        const f32 len = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
-        const std::array<f32, 3> dir = len > 1e-4f ? std::array<f32, 3>{q[0] / len, q[1] / len, q[2] / len}
-                                                   : std::array<f32, 3>{0.0f, 0.0f, -1.0f};
         std::scoped_lock lk{g_points_mutex};
+        // Measure in world space (camera axes undone), so turning or snapping the camera never
+        // counts as a jump: only the emitter itself hopping to a different place does.
+        const auto& q = best.local;
+        const auto& cm = g_camera.m;
+        const std::array<f32, 3> wq{cm[0] * q[0] + cm[1] * q[1] + cm[2] * q[2],
+                                    cm[4] * q[0] + cm[5] * q[1] + cm[6] * q[2],
+                                    cm[8] * q[0] + cm[9] * q[1] + cm[10] * q[2]};
+        const f32 len = std::sqrt(wq[0] * wq[0] + wq[1] * wq[1] + wq[2] * wq[2]);
+        const std::array<f32, 3> dir = len > 1e-4f ? std::array<f32, 3>{wq[0] / len, wq[1] / len, wq[2] / len}
+                                                   : std::array<f32, 3>{0.0f, 0.0f, -1.0f};
+        // Camera cuts (cutscenes, respawn, fast travel, camera reset) teleport the listener and
+        // make every sound jump at once: ignore jumps for a moment after one.
+        {
+            static std::array<f32, 3> last_cam{};
+            static Clock::time_point last_cam_time{};
+            const auto& cp = g_camera.pos;
+            const f32 dx = cp[0] - last_cam[0], dy = cp[1] - last_cam[1], dz = cp[2] - last_cam[2];
+            if (dx * dx + dy * dy + dz * dz > 9.0f &&
+                now - last_cam_time < std::chrono::milliseconds(500)) {
+                g_camera_cut = now;
+            }
+            last_cam = cp;
+            last_cam_time = now;
+        }
+        const bool after_cut = now - g_camera_cut < std::chrono::milliseconds(750);
         auto& j = g_jumpy[sound];
-        if (j.last != Clock::time_point{} && now - j.last < std::chrono::milliseconds(150) &&
+        if (!after_cut && j.last != Clock::time_point{} && now - j.last < std::chrono::milliseconds(150) &&
             j.dir[0] * dir[0] + j.dir[1] * dir[1] + j.dir[2] * dir[2] < 0.5f) {
             ++j.jumps;
             j.recent[j.ri++ % j.recent.size()] = now;
@@ -815,6 +839,34 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
                 j.vanilla = true;
                 j.reason = "surround";
             }
+        }
+        // Bin study: log TotK's per-entry angular bins next to the emitter points for
+        // multi-emitter sounds, ~2x per second each, to learn how the game spreads them.
+        if (best.n >= 3 && now - j.bins_logged > std::chrono::milliseconds(500) &&
+            g_bin_lines < 4000) {
+            j.bins_logged = now;
+            ++g_bin_lines;
+            std::string line;
+            for (u32 i = 0; i < count && i < 16; ++i) {
+                const u64 e = mem.Read64(entries + 8ull * i);
+                if (e == 0 || (mem.Read8(e) & 1) == 0) {
+                    continue;
+                }
+                line += std::format(" e{}[l{} b{} m{:016x} d{:.1f}]", i, mem.Read8(e + 2),
+                                    mem.Read8(e + 1), mem.Read64(e + 0x28), ReadF32(mem, e + 8));
+            }
+            line += " pts";
+            for (u32 k = 0; k < best.n; ++k) {
+                const auto& pt = best.pts[k];
+                const f32 hz = std::sqrt(pt[0] * pt[0] + pt[2] * pt[2]);
+                line += std::format(" az{:.0f}/el{:.0f}/{:.1f}m",
+                                    std::atan2(pt[0], -pt[2]) * 57.2958f,
+                                    std::atan2(pt[1], std::max(hz, 1e-4f)) * 57.2958f,
+                                    best.pts_dist[k]);
+            }
+            const auto& cf = g_camera.m;
+            line += std::format(" camyaw{:.0f}", std::atan2(-cf[2], -cf[10]) * 57.2958f);
+            LOG_INFO(Kernel_SVC, "TotK spatial bins sound={:#x}{}", sound, line);
         }
         if (handback_on && j.vanilla) {
             hand_back = true;

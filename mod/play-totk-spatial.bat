@@ -14,7 +14,7 @@ rem   EDEN_SPATIAL_REAR_WIDTH         0-1, keeps sounds behind you apart by push
 rem                                   toward the rear speakers; 0 = exact directions
 rem   EDEN_SPATIAL_NEAR               meters; sounds closer than this surround you instead
 rem                                   of pointing (stops near-camera sounds flicking around)
-rem   EDEN_SPATIAL_HANDBACK           1 = sounds whose direction keeps jumping (leaves, grass)
+rem   EDEN_SPATIAL_HANDBACK           1 = (experimental, misfires) sounds whose direction jumps
 rem                                   go back to TotK's own pan; 0 = always positioned
 rem   EDEN_SPATIAL_REAR_SPREAD        0-1, blend sounds behind you into TotK's own mix
 rem   Objects mode only:
@@ -26,7 +26,7 @@ set EDEN_SPATIAL_HEIGHT_CROSSOVER=30
 set EDEN_SPATIAL_DECORRELATION=0.55
 set EDEN_SPATIAL_REAR_WIDTH=0.25
 set EDEN_SPATIAL_NEAR=0.75
-set EDEN_SPATIAL_HANDBACK=1
+set EDEN_SPATIAL_HANDBACK=0
 set EDEN_SPATIAL_REAR_SPREAD=0
 set EDEN_SPATIAL_OBJECT_DISTANCE=1
 set EDEN_SPATIAL_REAR_EQ=6
