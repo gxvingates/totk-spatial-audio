@@ -1,6 +1,6 @@
 @echo off
 rem TotK in Eden with true 3D positions (spatial output on the BEACN Game channel).
-rem   F3 in game = A/B toggle (high beep = spatial ON, low beep = vanilla mix).
+rem   F3 in game = cycle bed -> hybrid -> objects -> vanilla (a voice announces each mode).
 rem
 rem   EDEN_SPATIAL_RENDER   bed     = positions panned across 7.1.4 virtual speakers (headphones)
 rem                         objects = each sound sent as its own Atmos/DTS:X object
@@ -14,6 +14,8 @@ rem   EDEN_SPATIAL_REAR_WIDTH         0-1, keeps sounds behind you apart by push
 rem                                   toward the rear speakers; 0 = exact directions
 rem   EDEN_SPATIAL_NEAR               meters; sounds closer than this surround you instead
 rem                                   of pointing (stops near-camera sounds flicking around)
+rem   EDEN_SPATIAL_HANDBACK           1 = sounds whose direction keeps jumping (leaves, grass)
+rem                                   go back to TotK's own pan; 0 = always positioned
 rem   EDEN_SPATIAL_REAR_SPREAD        0-1, blend sounds behind you into TotK's own mix
 rem   Objects mode only:
 rem   EDEN_SPATIAL_OBJECT_DISTANCE    object distance in meters (1 sounded best on headphones)
@@ -24,6 +26,7 @@ set EDEN_SPATIAL_HEIGHT_CROSSOVER=30
 set EDEN_SPATIAL_DECORRELATION=0.55
 set EDEN_SPATIAL_REAR_WIDTH=0.25
 set EDEN_SPATIAL_NEAR=0.75
+set EDEN_SPATIAL_HANDBACK=1
 set EDEN_SPATIAL_REAR_SPREAD=0
 set EDEN_SPATIAL_OBJECT_DISTANCE=1
 set EDEN_SPATIAL_REAR_EQ=6

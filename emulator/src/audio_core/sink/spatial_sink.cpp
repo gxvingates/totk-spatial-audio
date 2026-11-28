@@ -26,6 +26,7 @@
 #include <propkeydef.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <wrl/client.h>
+#include <sapi.h>
 
 #include "audio_core/sink/sink_stream.h"
 #include "audio_core/spatial/object_bus.h"
@@ -271,6 +272,10 @@ public:
         if (const char* m = std::getenv("EDEN_SPATIAL_RENDER")) {
             bed_mode = std::string_view{m} == "bed";
             hybrid_mode = std::string_view{m} == "hybrid";
+        }
+        mode = bed_mode ? Mode::Bed : hybrid_mode ? Mode::Hybrid : Mode::Objects;
+        if (owns_objects) {
+            tts_thread = std::jthread([this] { SynthesizeAnnouncements(); });
         }
         if (owns_objects) {
             LOG_INFO(Audio_Sink, "Spatial: render mode {}",
@@ -528,19 +533,85 @@ private:
 
     /// A/B toggle: F3 while an Eden window is in the foreground switches spatial objects off
     /// (vanilla mix) and on. Polled here so it works regardless of which widget has focus.
+    /// Speaks the mode names once at startup into 48 kHz buffers (Windows SAPI rendering to
+    /// memory), so the F3 announcement plays inside the game's own output, not another device.
+    void SynthesizeAnnouncements() {
+        const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        static constexpr std::array<const wchar_t*, 4> phrases{
+            L"Spatial, bed mode", L"Spatial, hybrid mode", L"Spatial, objects mode", L"Vanilla"};
+        for (std::size_t i = 0; i < phrases.size(); ++i) {
+            ComPtr<ISpVoice> voice;
+            ComPtr<ISpStream> sp;
+            ComPtr<IStream> mem;
+            if (FAILED(CoCreateInstance(CLSID_SpVoice, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&voice))) ||
+                FAILED(CoCreateInstance(CLSID_SpStream, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&sp))) ||
+                FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &mem))) {
+                break;
+            }
+            WAVEFORMATEX wf{WAVE_FORMAT_PCM, 1, SampleRate, SampleRate * 2, 2, 16, 0};
+            if (FAILED(sp->SetBaseStream(mem.Get(), SPDFID_WaveFormatEx, &wf)) ||
+                FAILED(voice->SetOutput(sp.Get(), TRUE)) ||
+                FAILED(voice->Speak(phrases[i], SPF_DEFAULT, nullptr))) {
+                break;
+            }
+            STATSTG st{};
+            HGLOBAL h{};
+            if (FAILED(mem->Stat(&st, STATFLAG_NONAME)) || FAILED(GetHGlobalFromStream(mem.Get(), &h))) {
+                break;
+            }
+            const auto* pcm = static_cast<const s16*>(GlobalLock(h));
+            if (pcm) {
+                const std::size_t n = static_cast<std::size_t>(st.cbSize.QuadPart) / 2;
+                auto& out = announcements[i];
+                out.resize(n);
+                for (std::size_t k = 0; k < n; ++k) {
+                    out[k] = static_cast<f32>(pcm[k]) / 32768.0f;
+                }
+                GlobalUnlock(h);
+            }
+        }
+        announcements_ready.store(true, std::memory_order_release);
+        if (SUCCEEDED(co)) {
+            CoUninitialize();
+        }
+    }
+
+    /// F3 (or the Qt hotkey) cycles bed -> hybrid -> objects -> vanilla and announces it.
     void PollToggleKey() {
         if (!owns_objects) {
             return;
         }
+        auto& bus = Spatial::ObjectBus::Get();
+        int presses = bus.TakeCycleRequests();
+        bus.TakeToggleCue(); // the old beep cue is replaced by spoken announcements
         const bool down = (GetAsyncKeyState(VK_F3) & 0x8000) != 0;
         if (down && !f3_was_down) {
             DWORD pid = 0;
             GetWindowThreadProcessId(GetForegroundWindow(), &pid);
             if (pid == GetCurrentProcessId()) {
-                Spatial::ObjectBus::Get().ToggleEnabled();
+                ++presses;
             }
         }
         f3_was_down = down;
+        // The Qt shortcut and the key poll can both see one press: count it once.
+        if (presses == 0 || pass_counter - last_cycle_pass < 25) {
+            return;
+        }
+        last_cycle_pass = pass_counter;
+        mode = static_cast<Mode>((static_cast<int>(mode) + 1) % 4);
+        bed_mode = mode == Mode::Bed;
+        hybrid_mode = mode == Mode::Hybrid;
+        bus.SetEnabled(mode != Mode::Vanilla);
+        static constexpr std::array<const char*, 4> names{"bed", "hybrid", "objects", "vanilla"};
+        LOG_INFO(Audio_Sink, "Spatial: F3 -> {} mode", names[static_cast<int>(mode)]);
+        if (announcements_ready.load(std::memory_order_acquire) &&
+            !announcements[static_cast<int>(mode)].empty()) {
+            speech = &announcements[static_cast<int>(mode)];
+            speech_pos = 0;
+        } else {
+            cue_freq = mode == Mode::Vanilla ? 440.0f : 1320.0f;
+            cue_left = SampleRate / 6;
+        }
     }
 
     void RenderBed(u32 frames) {
@@ -554,9 +625,18 @@ private:
         }
         // Audible confirmation of the A/B toggle: high beep = spatial on, low beep = off.
         if (owns_objects) {
-            if (const int cue = Spatial::ObjectBus::Get().TakeToggleCue(); cue != 0) {
-                cue_freq = cue == 1 ? 1320.0f : 440.0f;
-                cue_left = SampleRate / 6; // ~170 ms
+            if (speech) {
+                // Spoken mode name, centred (front left + right).
+                for (u32 n = 0; n < frames && speech_pos < speech->size(); ++n, ++speech_pos) {
+                    const s32 v = static_cast<s32>((*speech)[speech_pos] * 0.6f * 32767.0f);
+                    for (int c = 0; c < 2; ++c) {
+                        s16& o = bed[n * BedChannels + c];
+                        o = static_cast<s16>(std::clamp(o + v, -32768, 32767));
+                    }
+                }
+                if (speech_pos >= speech->size()) {
+                    speech = nullptr;
+                }
             }
             for (u32 n = 0; n < frames && cue_left > 0; ++n, --cue_left) {
                 cue_phase += 2.0f * std::numbers::pi_v<f32> * cue_freq / SampleRate;
@@ -658,9 +738,10 @@ private:
                 // exact direction so the endpoint renderer does not attenuate it a second time.
                 const f32 len = std::sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]);
                 // Near field: blend from pointing to surrounding as the sound reaches the listener.
-                const f32 spread = std::max(unstable, (near_radius > 0.0f && len < near_radius)
-                                                          ? 1.0f - len / near_radius
-                                                          : 0.0f);
+                (void)unstable; // spreading unstable sounds evenly sounded boxed in; see the hook
+                const f32 spread = (near_radius > 0.0f && len < near_radius)
+                                       ? 1.0f - len / near_radius
+                                       : 0.0f;
                 if (rear_width > 0.0f && len > 1e-3f && pos[2] > 0.0f) {
                     // Rear hemisphere: d = degrees off dead-behind, warped d' = 90 (d/90)^k.
                     const f32 hz = std::sqrt(pos[0] * pos[0] + pos[2] * pos[2]);
@@ -941,6 +1022,14 @@ private:
     f32 object_gain{1.0f};
     bool bed_mode{false};
     bool hybrid_mode{false};
+    enum class Mode { Bed, Hybrid, Objects, Vanilla };
+    Mode mode{Mode::Objects};
+    u64 last_cycle_pass{0};
+    std::array<std::vector<f32>, 4> announcements;
+    std::atomic<bool> announcements_ready{false};
+    const std::vector<f32>* speech{nullptr};
+    std::size_t speech_pos{0};
+    std::jthread tts_thread;
     f32 object_distance{DefaultObjectDistance};
     f32 rear_eq_db{0.0f};
     bool f3_was_down{false};

@@ -70,6 +70,14 @@ public:
 
     /// A/B switch: when disabled, nothing is placed and the game's own mix plays (vanilla).
     bool ToggleEnabled();
+    /// Turns object placement on or off without a cue (the sink's mode cycle owns the cue).
+    void SetEnabled(bool on) {
+        enabled.store(on, std::memory_order_relaxed);
+    }
+    /// Hotkey presses waiting for the sink to advance its render-mode cycle.
+    int TakeCycleRequests() {
+        return cycle_requests.exchange(0);
+    }
     bool IsEnabled() const {
         return enabled.load(std::memory_order_relaxed);
     }
@@ -116,6 +124,7 @@ private:
     std::atomic<u64> sends_wet{};
     std::atomic<bool> enabled{true};
     std::atomic<int> toggle_cue{0};
+    std::atomic<int> cycle_requests{0};
     std::chrono::steady_clock::time_point last_diag{};
 
     Packet building; // producer-thread only

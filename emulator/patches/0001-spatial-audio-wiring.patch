@@ -1,5 +1,5 @@
 diff --git a/src/audio_core/CMakeLists.txt b/src/audio_core/CMakeLists.txt
-index 4d37217..4e1c454 100644
+index 4d37217..8a47d97 100644
 --- a/src/audio_core/CMakeLists.txt
 +++ b/src/audio_core/CMakeLists.txt
 @@ -1,4 +1,4 @@
@@ -23,7 +23,7 @@ index 4d37217..4e1c454 100644
 +        spatial/object_source.h
 +        spatial/test_source.h)
 +
-+    target_link_libraries(audio_core PRIVATE ole32 avrt user32)
++    target_link_libraries(audio_core PRIVATE ole32 avrt user32 sapi)
 +    target_compile_definitions(audio_core PRIVATE HAVE_SPATIAL_AUDIO=1)
 +endif()
 +
@@ -387,10 +387,10 @@ index 184d4e5..0c29131 100644
          Settings::AudioEngine::Null,
 diff --git a/src/audio_core/sink/spatial_sink.cpp b/src/audio_core/sink/spatial_sink.cpp
 new file mode 100644
-index 0000000..9ee87da
+index 0000000..bd1fbb8
 --- /dev/null
 +++ b/src/audio_core/sink/spatial_sink.cpp
-@@ -0,0 +1,1064 @@
+@@ -0,0 +1,1153 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -419,6 +419,7 @@ index 0000000..9ee87da
 +#include <propkeydef.h>
 +#include <functiondiscoverykeys_devpkey.h>
 +#include <wrl/client.h>
++#include <sapi.h>
 +
 +#include "audio_core/sink/sink_stream.h"
 +#include "audio_core/spatial/object_bus.h"
@@ -664,6 +665,10 @@ index 0000000..9ee87da
 +        if (const char* m = std::getenv("EDEN_SPATIAL_RENDER")) {
 +            bed_mode = std::string_view{m} == "bed";
 +            hybrid_mode = std::string_view{m} == "hybrid";
++        }
++        mode = bed_mode ? Mode::Bed : hybrid_mode ? Mode::Hybrid : Mode::Objects;
++        if (owns_objects) {
++            tts_thread = std::jthread([this] { SynthesizeAnnouncements(); });
 +        }
 +        if (owns_objects) {
 +            LOG_INFO(Audio_Sink, "Spatial: render mode {}",
@@ -921,19 +926,85 @@ index 0000000..9ee87da
 +
 +    /// A/B toggle: F3 while an Eden window is in the foreground switches spatial objects off
 +    /// (vanilla mix) and on. Polled here so it works regardless of which widget has focus.
++    /// Speaks the mode names once at startup into 48 kHz buffers (Windows SAPI rendering to
++    /// memory), so the F3 announcement plays inside the game's own output, not another device.
++    void SynthesizeAnnouncements() {
++        const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
++        static constexpr std::array<const wchar_t*, 4> phrases{
++            L"Spatial, bed mode", L"Spatial, hybrid mode", L"Spatial, objects mode", L"Vanilla"};
++        for (std::size_t i = 0; i < phrases.size(); ++i) {
++            ComPtr<ISpVoice> voice;
++            ComPtr<ISpStream> sp;
++            ComPtr<IStream> mem;
++            if (FAILED(CoCreateInstance(CLSID_SpVoice, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&voice))) ||
++                FAILED(CoCreateInstance(CLSID_SpStream, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&sp))) ||
++                FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &mem))) {
++                break;
++            }
++            WAVEFORMATEX wf{WAVE_FORMAT_PCM, 1, SampleRate, SampleRate * 2, 2, 16, 0};
++            if (FAILED(sp->SetBaseStream(mem.Get(), SPDFID_WaveFormatEx, &wf)) ||
++                FAILED(voice->SetOutput(sp.Get(), TRUE)) ||
++                FAILED(voice->Speak(phrases[i], SPF_DEFAULT, nullptr))) {
++                break;
++            }
++            STATSTG st{};
++            HGLOBAL h{};
++            if (FAILED(mem->Stat(&st, STATFLAG_NONAME)) || FAILED(GetHGlobalFromStream(mem.Get(), &h))) {
++                break;
++            }
++            const auto* pcm = static_cast<const s16*>(GlobalLock(h));
++            if (pcm) {
++                const std::size_t n = static_cast<std::size_t>(st.cbSize.QuadPart) / 2;
++                auto& out = announcements[i];
++                out.resize(n);
++                for (std::size_t k = 0; k < n; ++k) {
++                    out[k] = static_cast<f32>(pcm[k]) / 32768.0f;
++                }
++                GlobalUnlock(h);
++            }
++        }
++        announcements_ready.store(true, std::memory_order_release);
++        if (SUCCEEDED(co)) {
++            CoUninitialize();
++        }
++    }
++
++    /// F3 (or the Qt hotkey) cycles bed -> hybrid -> objects -> vanilla and announces it.
 +    void PollToggleKey() {
 +        if (!owns_objects) {
 +            return;
 +        }
++        auto& bus = Spatial::ObjectBus::Get();
++        int presses = bus.TakeCycleRequests();
++        bus.TakeToggleCue(); // the old beep cue is replaced by spoken announcements
 +        const bool down = (GetAsyncKeyState(VK_F3) & 0x8000) != 0;
 +        if (down && !f3_was_down) {
 +            DWORD pid = 0;
 +            GetWindowThreadProcessId(GetForegroundWindow(), &pid);
 +            if (pid == GetCurrentProcessId()) {
-+                Spatial::ObjectBus::Get().ToggleEnabled();
++                ++presses;
 +            }
 +        }
 +        f3_was_down = down;
++        // The Qt shortcut and the key poll can both see one press: count it once.
++        if (presses == 0 || pass_counter - last_cycle_pass < 25) {
++            return;
++        }
++        last_cycle_pass = pass_counter;
++        mode = static_cast<Mode>((static_cast<int>(mode) + 1) % 4);
++        bed_mode = mode == Mode::Bed;
++        hybrid_mode = mode == Mode::Hybrid;
++        bus.SetEnabled(mode != Mode::Vanilla);
++        static constexpr std::array<const char*, 4> names{"bed", "hybrid", "objects", "vanilla"};
++        LOG_INFO(Audio_Sink, "Spatial: F3 -> {} mode", names[static_cast<int>(mode)]);
++        if (announcements_ready.load(std::memory_order_acquire) &&
++            !announcements[static_cast<int>(mode)].empty()) {
++            speech = &announcements[static_cast<int>(mode)];
++            speech_pos = 0;
++        } else {
++            cue_freq = mode == Mode::Vanilla ? 440.0f : 1320.0f;
++            cue_left = SampleRate / 6;
++        }
 +    }
 +
 +    void RenderBed(u32 frames) {
@@ -947,9 +1018,18 @@ index 0000000..9ee87da
 +        }
 +        // Audible confirmation of the A/B toggle: high beep = spatial on, low beep = off.
 +        if (owns_objects) {
-+            if (const int cue = Spatial::ObjectBus::Get().TakeToggleCue(); cue != 0) {
-+                cue_freq = cue == 1 ? 1320.0f : 440.0f;
-+                cue_left = SampleRate / 6; // ~170 ms
++            if (speech) {
++                // Spoken mode name, centred (front left + right).
++                for (u32 n = 0; n < frames && speech_pos < speech->size(); ++n, ++speech_pos) {
++                    const s32 v = static_cast<s32>((*speech)[speech_pos] * 0.6f * 32767.0f);
++                    for (int c = 0; c < 2; ++c) {
++                        s16& o = bed[n * BedChannels + c];
++                        o = static_cast<s16>(std::clamp(o + v, -32768, 32767));
++                    }
++                }
++                if (speech_pos >= speech->size()) {
++                    speech = nullptr;
++                }
 +            }
 +            for (u32 n = 0; n < frames && cue_left > 0; ++n, --cue_left) {
 +                cue_phase += 2.0f * std::numbers::pi_v<f32> * cue_freq / SampleRate;
@@ -1051,9 +1131,10 @@ index 0000000..9ee87da
 +                // exact direction so the endpoint renderer does not attenuate it a second time.
 +                const f32 len = std::sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]);
 +                // Near field: blend from pointing to surrounding as the sound reaches the listener.
-+                const f32 spread = std::max(unstable, (near_radius > 0.0f && len < near_radius)
-+                                                          ? 1.0f - len / near_radius
-+                                                          : 0.0f);
++                (void)unstable; // spreading unstable sounds evenly sounded boxed in; see the hook
++                const f32 spread = (near_radius > 0.0f && len < near_radius)
++                                       ? 1.0f - len / near_radius
++                                       : 0.0f;
 +                if (rear_width > 0.0f && len > 1e-3f && pos[2] > 0.0f) {
 +                    // Rear hemisphere: d = degrees off dead-behind, warped d' = 90 (d/90)^k.
 +                    const f32 hz = std::sqrt(pos[0] * pos[0] + pos[2] * pos[2]);
@@ -1334,6 +1415,14 @@ index 0000000..9ee87da
 +    f32 object_gain{1.0f};
 +    bool bed_mode{false};
 +    bool hybrid_mode{false};
++    enum class Mode { Bed, Hybrid, Objects, Vanilla };
++    Mode mode{Mode::Objects};
++    u64 last_cycle_pass{0};
++    std::array<std::vector<f32>, 4> announcements;
++    std::atomic<bool> announcements_ready{false};
++    const std::vector<f32>* speech{nullptr};
++    std::size_t speech_pos{0};
++    std::jthread tts_thread;
 +    f32 object_distance{DefaultObjectDistance};
 +    f32 rear_eq_db{0.0f};
 +    bool f3_was_down{false};
@@ -1517,10 +1606,10 @@ index 0000000..c9725b5
 +} // namespace AudioCore::Sink
 diff --git a/src/audio_core/spatial/object_bus.cpp b/src/audio_core/spatial/object_bus.cpp
 new file mode 100644
-index 0000000..34a7be6
+index 0000000..d5aca39
 --- /dev/null
 +++ b/src/audio_core/spatial/object_bus.cpp
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,257 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -1617,11 +1706,9 @@ index 0000000..34a7be6
 +}
 +
 +bool ObjectBus::ToggleEnabled() {
-+    const bool now_on = !enabled.load();
-+    enabled.store(now_on);
-+    toggle_cue.store(now_on ? 1 : 2);
-+    LOG_INFO(Audio_Sink, "Spatial audio {}", now_on ? "ENABLED" : "DISABLED (vanilla mix)");
-+    return now_on;
++    // The spatial sink cycles render modes (bed, hybrid, objects, vanilla) and announces each.
++    cycle_requests.fetch_add(1);
++    return enabled.load();
 +}
 +
 +f32 ObjectBus::GetBedShare(u32 voice_id) const {
@@ -1782,10 +1869,10 @@ index 0000000..34a7be6
 +} // namespace AudioCore::Spatial
 diff --git a/src/audio_core/spatial/object_bus.h b/src/audio_core/spatial/object_bus.h
 new file mode 100644
-index 0000000..25619ab
+index 0000000..243ee35
 --- /dev/null
 +++ b/src/audio_core/spatial/object_bus.h
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,140 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -1858,6 +1945,14 @@ index 0000000..25619ab
 +
 +    /// A/B switch: when disabled, nothing is placed and the game's own mix plays (vanilla).
 +    bool ToggleEnabled();
++    /// Turns object placement on or off without a cue (the sink's mode cycle owns the cue).
++    void SetEnabled(bool on) {
++        enabled.store(on, std::memory_order_relaxed);
++    }
++    /// Hotkey presses waiting for the sink to advance its render-mode cycle.
++    int TakeCycleRequests() {
++        return cycle_requests.exchange(0);
++    }
 +    bool IsEnabled() const {
 +        return enabled.load(std::memory_order_relaxed);
 +    }
@@ -1904,6 +1999,7 @@ index 0000000..25619ab
 +    std::atomic<u64> sends_wet{};
 +    std::atomic<bool> enabled{true};
 +    std::atomic<int> toggle_cue{0};
++    std::atomic<int> cycle_requests{0};
 +    std::chrono::steady_clock::time_point last_diag{};
 +
 +    Packet building; // producer-thread only
@@ -2115,10 +2211,10 @@ index c7141fd..9460d7e 100644
      std::array<uint64_t, 8> args;
 diff --git a/src/core/hle/kernel/svc/svc_totk_spatial.cpp b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
 new file mode 100644
-index 0000000..1529e96
+index 0000000..03e95e4
 --- /dev/null
 +++ b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
-@@ -0,0 +1,821 @@
+@@ -0,0 +1,899 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -2304,6 +2400,19 @@ index 0000000..1529e96
 +    u64 sound_types[4]{};
 +    Clock::time_point last{};
 +} g_stats;
++
++struct JumpWatch {
++    std::array<f32, 3> dir{};
++    Clock::time_point last{};
++    std::array<Clock::time_point, 3> recent{};
++    u32 ri{};
++    Clock::time_point handback_until{};
++    u32 jumps{}, updates{}, handed_back{}, entries{}, points{};
++    f32 distance{}, width{-1.0f};
++    bool fallback{};
++};
++std::unordered_map<u64, JumpWatch> g_jumpy;
++Clock::time_point g_jumpy_logged{};
 +
 +void MaybeLogStats() {
 +    const auto now = Clock::now();
@@ -2772,6 +2881,7 @@ index 0000000..1529e96
 +            diag_point = ep;
 +        }
 +    }
++    const bool via_fallback = !have;
 +    if (!have) {
 +        std::scoped_lock lk{g_points_mutex};
 +        if (!FallbackPosition(mem, sound, best)) {
@@ -2828,6 +2938,7 @@ index 0000000..1529e96
 +        .volume = 1.0f, // renderer supplies the game's gain
 +        .priority = 1.0f / (1.0f + best.distance),
 +    };
++    f32 width_seen = -1.0f;
 +    // Angular width from TotK's own bins: entry+1 = bin count (power of two), entry+0x28 = mask
 +    // of occupied bins. Narrow sounds stay pure objects; wide ones keep part of TotK's 5.1 pan.
 +    if (best_entry != 0) {
@@ -2836,6 +2947,7 @@ index 0000000..1529e96
 +            const u64 mask = mem.Read64(best_entry + 0x28);
 +            const f32 width = static_cast<f32>(std::popcount(mask)) / static_cast<f32>(bins);
 +            const f32 t = std::clamp((width - 0.125f) / (0.5f - 0.125f), 0.0f, 1.0f);
++            width_seen = width;
 +            placement.object_share = 1.0f - 0.4f * t;
 +            placement.bed_share =
 +                std::sqrt(std::max(0.0f, 1.0f - placement.object_share * placement.object_share));
@@ -2861,6 +2973,68 @@ index 0000000..1529e96
 +            placement.object_share = rear_share;
 +            placement.bed_share = std::sqrt(
 +                std::max(0.0f, 1.0f - placement.object_share * placement.object_share));
++        }
++    }
++    // Direction-jump watch. Some ambience (leaves, grass) is placed from emitter points that hop
++    // around the listener as you move; positioned exactly, it whips from side to side. A sound
++    // whose direction jumps by more than 60 degrees three times within 2 s is handed back to
++    // TotK's own pan for 3 s (vanilla renders those as a wide, steady spread).
++    // EDEN_SPATIAL_HANDBACK=0 disables the hand-back (jumps are still logged).
++    {
++        static const bool handback_on = [] {
++            const char* v = std::getenv("EDEN_SPATIAL_HANDBACK");
++            return !(v && v[0] == '0');
++        }();
++        const auto now = Clock::now();
++        const auto& q = best.local;
++        const f32 len = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
++        const std::array<f32, 3> dir = len > 1e-4f ? std::array<f32, 3>{q[0] / len, q[1] / len, q[2] / len}
++                                                   : std::array<f32, 3>{0.0f, 0.0f, -1.0f};
++        std::scoped_lock lk{g_points_mutex};
++        auto& j = g_jumpy[sound];
++        if (j.last != Clock::time_point{} && now - j.last < std::chrono::milliseconds(150) &&
++            j.dir[0] * dir[0] + j.dir[1] * dir[1] + j.dir[2] * dir[2] < 0.5f) {
++            ++j.jumps;
++            j.recent[j.ri++ % j.recent.size()] = now;
++            const auto oldest = *std::min_element(j.recent.begin(), j.recent.end());
++            if (now - oldest < std::chrono::seconds(2)) {
++                j.handback_until = now + std::chrono::seconds(3);
++            }
++        }
++        j.dir = dir;
++        j.last = now;
++        ++j.updates;
++        j.entries = count;
++        j.points = best.n;
++        j.distance = best.distance;
++        j.fallback = via_fallback;
++        j.width = width_seen;
++        if (handback_on && now < j.handback_until) {
++            placement.object_share = 0.0f;
++            placement.bed_share = 1.0f;
++            ++j.handed_back;
++        }
++        if (now - g_jumpy_logged > std::chrono::seconds(5)) {
++            g_jumpy_logged = now;
++            std::vector<std::pair<u32, u64>> top;
++            for (const auto& [snd, st] : g_jumpy) {
++                if (st.jumps > 0) {
++                    top.emplace_back(st.jumps, snd);
++                }
++            }
++            std::sort(top.rbegin(), top.rend());
++            for (size_t i = 0; i < top.size() && i < 6; ++i) {
++                const auto& st = g_jumpy[top[i].second];
++                LOG_INFO(Kernel_SVC,
++                         "TotK spatial jumpy sound={:#x} jumps={} updates={} handed-back={} "
++                         "entries={} points={} dist={:.1f} src={} width={:.2f}",
++                         top[i].second, st.jumps, st.updates, st.handed_back, st.entries, st.points,
++                         st.distance, st.fallback ? "fallback" : "entries", st.width);
++            }
++            std::erase_if(g_jumpy, [&](const auto& kv) { return now - kv.second.last > std::chrono::seconds(10); });
++            for (auto& [snd, st] : g_jumpy) {
++                st.jumps = st.updates = st.handed_back = 0;
++            }
 +        }
 +    }
 +    if (best.n > 1) {
@@ -3009,7 +3183,7 @@ index 876b3c6..757f977 100644
  } // namespace UISettings
  
 diff --git a/src/yuzu/main_window.cpp b/src/yuzu/main_window.cpp
-index f9151e1..7e06414 100644
+index f9151e1..a8b80e0 100644
 --- a/src/yuzu/main_window.cpp
 +++ b/src/yuzu/main_window.cpp
 @@ -5,6 +5,7 @@
@@ -3020,14 +3194,13 @@ index f9151e1..7e06414 100644
  #include "core/launch_params.h"
  #if defined(QT_STATICPLUGIN) && !defined(__APPLE__)
  #undef VMA_IMPLEMENTATION
-@@ -1771,6 +1772,13 @@ void MainWindow::InitializeHotkeys() {
+@@ -1771,6 +1772,12 @@ void MainWindow::InitializeHotkeys() {
      connect_shortcut(QStringLiteral("Audio Volume Down"), &MainWindow::OnDecreaseVolume);
      connect_shortcut(QStringLiteral("Audio Volume Up"), &MainWindow::OnIncreaseVolume);
  
 +    connect_shortcut(QStringLiteral("Toggle Spatial Audio"), [this] {
-+        const bool on = AudioCore::Spatial::ObjectBus::Get().ToggleEnabled();
-+        statusBar()->showMessage(on ? tr("Spatial audio: ON (Atmos objects)  [F3 to toggle]")
-+                                    : tr("Spatial audio: OFF (vanilla TotK mix)  [F3 to toggle]"),
++        AudioCore::Spatial::ObjectBus::Get().ToggleEnabled();
++        statusBar()->showMessage(tr("Spatial audio: next mode (bed / hybrid / objects / vanilla)"),
 +                                 4000);
 +    });
 +

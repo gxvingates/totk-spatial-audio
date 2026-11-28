@@ -184,6 +184,19 @@ struct Stats {
     Clock::time_point last{};
 } g_stats;
 
+struct JumpWatch {
+    std::array<f32, 3> dir{};
+    Clock::time_point last{};
+    std::array<Clock::time_point, 3> recent{};
+    u32 ri{};
+    Clock::time_point handback_until{};
+    u32 jumps{}, updates{}, handed_back{}, entries{}, points{};
+    f32 distance{}, width{-1.0f};
+    bool fallback{};
+};
+std::unordered_map<u64, JumpWatch> g_jumpy;
+Clock::time_point g_jumpy_logged{};
+
 void MaybeLogStats() {
     const auto now = Clock::now();
     if (now - g_stats.last < std::chrono::seconds(5)) {
@@ -651,6 +664,7 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
             diag_point = ep;
         }
     }
+    const bool via_fallback = !have;
     if (!have) {
         std::scoped_lock lk{g_points_mutex};
         if (!FallbackPosition(mem, sound, best)) {
@@ -707,6 +721,7 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
         .volume = 1.0f, // renderer supplies the game's gain
         .priority = 1.0f / (1.0f + best.distance),
     };
+    f32 width_seen = -1.0f;
     // Angular width from TotK's own bins: entry+1 = bin count (power of two), entry+0x28 = mask
     // of occupied bins. Narrow sounds stay pure objects; wide ones keep part of TotK's 5.1 pan.
     if (best_entry != 0) {
@@ -715,6 +730,7 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
             const u64 mask = mem.Read64(best_entry + 0x28);
             const f32 width = static_cast<f32>(std::popcount(mask)) / static_cast<f32>(bins);
             const f32 t = std::clamp((width - 0.125f) / (0.5f - 0.125f), 0.0f, 1.0f);
+            width_seen = width;
             placement.object_share = 1.0f - 0.4f * t;
             placement.bed_share =
                 std::sqrt(std::max(0.0f, 1.0f - placement.object_share * placement.object_share));
@@ -740,6 +756,68 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
             placement.object_share = rear_share;
             placement.bed_share = std::sqrt(
                 std::max(0.0f, 1.0f - placement.object_share * placement.object_share));
+        }
+    }
+    // Direction-jump watch. Some ambience (leaves, grass) is placed from emitter points that hop
+    // around the listener as you move; positioned exactly, it whips from side to side. A sound
+    // whose direction jumps by more than 60 degrees three times within 2 s is handed back to
+    // TotK's own pan for 3 s (vanilla renders those as a wide, steady spread).
+    // EDEN_SPATIAL_HANDBACK=0 disables the hand-back (jumps are still logged).
+    {
+        static const bool handback_on = [] {
+            const char* v = std::getenv("EDEN_SPATIAL_HANDBACK");
+            return !(v && v[0] == '0');
+        }();
+        const auto now = Clock::now();
+        const auto& q = best.local;
+        const f32 len = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+        const std::array<f32, 3> dir = len > 1e-4f ? std::array<f32, 3>{q[0] / len, q[1] / len, q[2] / len}
+                                                   : std::array<f32, 3>{0.0f, 0.0f, -1.0f};
+        std::scoped_lock lk{g_points_mutex};
+        auto& j = g_jumpy[sound];
+        if (j.last != Clock::time_point{} && now - j.last < std::chrono::milliseconds(150) &&
+            j.dir[0] * dir[0] + j.dir[1] * dir[1] + j.dir[2] * dir[2] < 0.5f) {
+            ++j.jumps;
+            j.recent[j.ri++ % j.recent.size()] = now;
+            const auto oldest = *std::min_element(j.recent.begin(), j.recent.end());
+            if (now - oldest < std::chrono::seconds(2)) {
+                j.handback_until = now + std::chrono::seconds(3);
+            }
+        }
+        j.dir = dir;
+        j.last = now;
+        ++j.updates;
+        j.entries = count;
+        j.points = best.n;
+        j.distance = best.distance;
+        j.fallback = via_fallback;
+        j.width = width_seen;
+        if (handback_on && now < j.handback_until) {
+            placement.object_share = 0.0f;
+            placement.bed_share = 1.0f;
+            ++j.handed_back;
+        }
+        if (now - g_jumpy_logged > std::chrono::seconds(5)) {
+            g_jumpy_logged = now;
+            std::vector<std::pair<u32, u64>> top;
+            for (const auto& [snd, st] : g_jumpy) {
+                if (st.jumps > 0) {
+                    top.emplace_back(st.jumps, snd);
+                }
+            }
+            std::sort(top.rbegin(), top.rend());
+            for (size_t i = 0; i < top.size() && i < 6; ++i) {
+                const auto& st = g_jumpy[top[i].second];
+                LOG_INFO(Kernel_SVC,
+                         "TotK spatial jumpy sound={:#x} jumps={} updates={} handed-back={} "
+                         "entries={} points={} dist={:.1f} src={} width={:.2f}",
+                         top[i].second, st.jumps, st.updates, st.handed_back, st.entries, st.points,
+                         st.distance, st.fallback ? "fallback" : "entries", st.width);
+            }
+            std::erase_if(g_jumpy, [&](const auto& kv) { return now - kv.second.last > std::chrono::seconds(10); });
+            for (auto& [snd, st] : g_jumpy) {
+                st.jumps = st.updates = st.handed_back = 0;
+            }
         }
     }
     if (best.n > 1) {
