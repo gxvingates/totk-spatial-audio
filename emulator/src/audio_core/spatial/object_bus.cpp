@@ -25,6 +25,18 @@ void ObjectBus::CountPlacedVoice(u32 channel_count) {
     (channel_count == 1 ? placed_mono : placed_multi).fetch_add(1, std::memory_order_relaxed);
 }
 
+void ObjectBus::CountSends(u32 dry, u32 wet) {
+    sends_dry.fetch_add(dry, std::memory_order_relaxed);
+    sends_wet.fetch_add(wet, std::memory_order_relaxed);
+}
+
+bool ObjectBus::ToggleEnabled() {
+    const bool now_on = !enabled.load();
+    enabled.store(now_on);
+    LOG_INFO(Audio_Sink, "Spatial audio {}", now_on ? "ENABLED" : "DISABLED (vanilla mix)");
+    return now_on;
+}
+
 void ObjectBus::SetGain(u32 voice_id, f32 gain) {
     std::unique_lock lk{placement_mutex};
     gains[voice_id] = gain;
@@ -43,6 +55,9 @@ void ObjectBus::ClearAllPlacements() {
 }
 
 bool ObjectBus::IsPlaced(u32 voice_id) const {
+    if (!enabled.load(std::memory_order_relaxed)) {
+        return false;
+    }
     std::shared_lock lk{placement_mutex};
     const auto it = placements.find(voice_id);
     return it != placements.end() &&
@@ -84,8 +99,11 @@ void ObjectBus::EndFrame(u32 session_id, u32 sample_count) {
     const auto now = std::chrono::steady_clock::now();
     if (now - last_diag > std::chrono::seconds(5)) {
         last_diag = now;
-        LOG_INFO(Audio_Sink, "Spatial bus 5s: placed voice-commands mono={} multichannel={}",
-                 placed_mono.exchange(0), placed_multi.exchange(0));
+        LOG_INFO(Audio_Sink,
+                 "Spatial bus 5s: placed voice-commands mono={} multichannel={}; object sends: "
+                 "dry replaced={} effect kept={}",
+                 placed_mono.exchange(0), placed_multi.exchange(0), sends_dry.exchange(0),
+                 sends_wet.exchange(0));
     }
     {
         std::scoped_lock lk{queue_mutex};

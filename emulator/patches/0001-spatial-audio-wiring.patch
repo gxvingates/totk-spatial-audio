@@ -72,7 +72,7 @@ index ca6a236..e0bede9 100644
      GenerateEnd<VolumeRampCommand>(cmd);
  }
 diff --git a/src/audio_core/renderer/command/command_generator.cpp b/src/audio_core/renderer/command/command_generator.cpp
-index 44f2665..d9b7f80 100644
+index 44f2665..7751cd8 100644
 --- a/src/audio_core/renderer/command/command_generator.cpp
 +++ b/src/audio_core/renderer/command/command_generator.cpp
 @@ -4,6 +4,12 @@
@@ -101,7 +101,7 @@ index 44f2665..d9b7f80 100644
  #include "audio_core/renderer/performance/entry_aspect.h"
  #include "audio_core/renderer/sink/device_sink_info.h"
  #include "audio_core/renderer/sink/sink_context.h"
-@@ -234,7 +243,65 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
+@@ -234,7 +243,70 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
  
          voice_info.prev_volume = voice_info.volume;
  
@@ -115,6 +115,8 @@ index 44f2665..d9b7f80 100644
 +        if (voice_info.channel_count == 1 &&
 +            Spatial::ObjectBus::Get().IsPlaced(voice_info.node_id)) {
 +            f32 dry_power{0.0f};
++            u32 n_dry{0};
++            u32 n_wet{0};
 +            const auto sum_sq = [](std::span<const f32> v) {
 +                f32 s{0.0f};
 +                for (const f32 x : v) {
@@ -133,6 +135,7 @@ index 44f2665..d9b7f80 100644
 +                                static_cast<s32>(mix_id) != UnusedSplitterId) {
 +                                auto mix_info{mix_context.GetInfo(mix_id)};
 +                                if (IsEffectBus(*mix_info)) {
++                                    ++n_wet;
 +                                    GenerateVoiceMixCommand(
 +                                        destination->GetMixVolume(), destination->GetMixVolumePrev(),
 +                                        voice_state, mix_info->buffer_offset,
@@ -140,6 +143,7 @@ index 44f2665..d9b7f80 100644
 +                                        render_context.mix_buffer_count + channel,
 +                                        voice_info.node_id);
 +                                } else {
++                                    ++n_dry;
 +                                    dry_power =
 +                                        std::max(dry_power, sum_sq(destination->GetMixVolume()));
 +                                }
@@ -164,11 +168,12 @@ index 44f2665..d9b7f80 100644
 +                channel_resource.prev_mix_volumes = channel_resource.mix_volumes;
 +            }
 +            Spatial::ObjectBus::Get().SetGain(voice_info.node_id, std::sqrt(dry_power));
++            Spatial::ObjectBus::Get().CountSends(n_dry, n_wet);
 +        } else if (voice_info.mix_id == UnusedMixId) {
              if (voice_info.splitter_id != UnusedSplitterId) {
                  auto i{channel};
                  auto destination{splitter_context.GetDestinationData(voice_info.splitter_id, i)};
-@@ -275,7 +342,57 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
+@@ -275,7 +347,57 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
      }
  }
  
@@ -387,3 +392,63 @@ index c7141fd..9460d7e 100644
      auto& kernel = system.Kernel();
      auto& process = GetCurrentProcess(kernel);
      std::array<uint64_t, 8> args;
+diff --git a/src/qt_common/config/uisettings.cpp b/src/qt_common/config/uisettings.cpp
+index 40f12b5..3da4c49 100644
+--- a/src/qt_common/config/uisettings.cpp
++++ b/src/qt_common/config/uisettings.cpp
+@@ -30,7 +30,7 @@ namespace UISettings {
+ // This must be in alphabetical order according to action name as it must have the same order as
+ // UISetting::values.shortcuts, which is alphabetically ordered.
+ // clang-format off
+-const std::array<Shortcut, 35> default_hotkeys{{
++const std::array<Shortcut, 36> default_hotkeys{{
+     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Audio Mute/Unmute")).toStdString(),          QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+M"),  std::string("Home+Dpad_Right"), Qt::WindowShortcut, false}},
+     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Audio Volume Down")).toStdString(),          QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("-"),       std::string("Home+Dpad_Down"), Qt::ApplicationShortcut, true}},
+     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Audio Volume Up")).toStdString(),            QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("="),       std::string("Home+Dpad_Up"), Qt::ApplicationShortcut, true}},
+@@ -66,6 +66,7 @@ const std::array<Shortcut, 35> default_hotkeys{{
+     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Toggle Performance Overlay")).toStdString(), QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+V"),  std::string(""), Qt::WindowShortcut, false}},
+     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Toggle Controller Overlay")).toStdString(),  QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+Shift+V"), std::string(""), Qt::WindowShortcut, false}},
+     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Toggle Cheat Overlay")).toStdString(),       QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+Shift+C"), std::string("Left_Stick+Right_Stick"), Qt::WindowShortcut, false}},
++    {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Toggle Spatial Audio")).toStdString(),       QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("F3"), std::string(""), Qt::ApplicationShortcut, false}},
+ }};
+ // clang-format on
+ 
+diff --git a/src/qt_common/config/uisettings.h b/src/qt_common/config/uisettings.h
+index 876b3c6..757f977 100644
+--- a/src/qt_common/config/uisettings.h
++++ b/src/qt_common/config/uisettings.h
+@@ -239,7 +239,7 @@ void SaveWindowState();
+ void RestoreWindowState(std::unique_ptr<QtConfig>& qtConfig);
+ 
+ // sync with uisettings.cpp
+-extern const std::array<Shortcut, 35> default_hotkeys;
++extern const std::array<Shortcut, 36> default_hotkeys;
+ 
+ } // namespace UISettings
+ 
+diff --git a/src/yuzu/main_window.cpp b/src/yuzu/main_window.cpp
+index f9151e1..7e06414 100644
+--- a/src/yuzu/main_window.cpp
++++ b/src/yuzu/main_window.cpp
+@@ -5,6 +5,7 @@
+ // Other platforms do, and thus have conflicting VulkanMemoryAllocator symbols
+ #include <cmath>
+ #include <sstream>
++#include "audio_core/spatial/object_bus.h"
+ #include "core/launch_params.h"
+ #if defined(QT_STATICPLUGIN) && !defined(__APPLE__)
+ #undef VMA_IMPLEMENTATION
+@@ -1771,6 +1772,13 @@ void MainWindow::InitializeHotkeys() {
+     connect_shortcut(QStringLiteral("Audio Volume Down"), &MainWindow::OnDecreaseVolume);
+     connect_shortcut(QStringLiteral("Audio Volume Up"), &MainWindow::OnIncreaseVolume);
+ 
++    connect_shortcut(QStringLiteral("Toggle Spatial Audio"), [this] {
++        const bool on = AudioCore::Spatial::ObjectBus::Get().ToggleEnabled();
++        statusBar()->showMessage(on ? tr("Spatial audio: ON (Atmos objects)  [F3 to toggle]")
++                                    : tr("Spatial audio: OFF (vanilla TotK mix)  [F3 to toggle]"),
++                                 4000);
++    });
++
+     connect_shortcut(QStringLiteral("Toggle Framerate Limit"), [this] {
+         Settings::ToggleStandardMode();
+         SetFPSSuffix();

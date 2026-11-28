@@ -50,6 +50,14 @@ public:
 
     /// Diagnostics: count placed voices by channel count (logged every few seconds).
     void CountPlacedVoice(u32 channel_count);
+    /// Diagnostics: dry sends replaced by objects vs effect sends kept, per voice channel.
+    void CountSends(u32 dry, u32 wet);
+
+    /// A/B switch: when disabled, nothing is placed and the game's own mix plays (vanilla).
+    bool ToggleEnabled();
+    bool IsEnabled() const {
+        return enabled.load(std::memory_order_relaxed);
+    }
 
     /// Placements not refreshed for this long are treated as gone.
     static constexpr std::chrono::milliseconds PlacementTimeout{300};
@@ -80,6 +88,9 @@ private:
     std::unordered_map<u32, f32> gains;
     std::atomic<u64> placed_mono{};
     std::atomic<u64> placed_multi{};
+    std::atomic<u64> sends_dry{};
+    std::atomic<u64> sends_wet{};
+    std::atomic<bool> enabled{true};
     std::chrono::steady_clock::time_point last_diag{};
 
     Packet building; // producer-thread only
