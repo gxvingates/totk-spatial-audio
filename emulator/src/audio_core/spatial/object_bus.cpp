@@ -33,6 +33,7 @@ void ObjectBus::CountSends(u32 dry, u32 wet) {
 bool ObjectBus::ToggleEnabled() {
     const bool now_on = !enabled.load();
     enabled.store(now_on);
+    toggle_cue.store(now_on ? 1 : 2);
     LOG_INFO(Audio_Sink, "Spatial audio {}", now_on ? "ENABLED" : "DISABLED (vanilla mix)");
     return now_on;
 }

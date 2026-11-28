@@ -330,6 +330,7 @@ private:
                 continue;
             }
 
+            PollToggleKey();
             RenderBed(frames);
             if (owns_objects) {
                 RenderObjects(frames, dynamic_available);
@@ -362,6 +363,23 @@ private:
         CoUninitialize();
     }
 
+    /// A/B toggle: F3 while an Eden window is in the foreground switches spatial objects off
+    /// (vanilla mix) and on. Polled here so it works regardless of which widget has focus.
+    void PollToggleKey() {
+        if (!owns_objects) {
+            return;
+        }
+        const bool down = (GetAsyncKeyState(VK_F3) & 0x8000) != 0;
+        if (down && !f3_was_down) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+            if (pid == GetCurrentProcessId()) {
+                Spatial::ObjectBus::Get().ToggleEnabled();
+            }
+        }
+        f3_was_down = down;
+    }
+
     void RenderBed(u32 frames) {
         bed_buffers = {};
         bed.assign(static_cast<std::size_t>(frames) * BedChannels, 0);
@@ -369,6 +387,19 @@ private:
             ProcessAudioOutAndRender(bed, frames);
             if (solo_objects) {
                 std::fill(bed.begin(), bed.end(), s16{0});
+            }
+        }
+        // Audible confirmation of the A/B toggle: high beep = spatial on, low beep = off.
+        if (owns_objects) {
+            if (const int cue = Spatial::ObjectBus::Get().TakeToggleCue(); cue != 0) {
+                cue_freq = cue == 1 ? 1320.0f : 440.0f;
+                cue_left = SampleRate / 6; // ~170 ms
+            }
+            for (u32 n = 0; n < frames && cue_left > 0; ++n, --cue_left) {
+                cue_phase += 2.0f * std::numbers::pi_v<f32> * cue_freq / SampleRate;
+                const s16 v = static_cast<s16>(6000.0f * std::sin(cue_phase));
+                bed[n * BedChannels + 0] = static_cast<s16>(std::clamp(bed[n * BedChannels + 0] + v, -32768, 32767));
+                bed[n * BedChannels + 1] = static_cast<s16>(std::clamp(bed[n * BedChannels + 1] + v, -32768, 32767));
             }
         }
         for (std::size_t c = 0; c < BedChannels; ++c) {
@@ -563,6 +594,10 @@ private:
     WAVEFORMATEX format{};
     HANDLE event{};
     bool solo_objects{false};
+    bool f3_was_down{false};
+    f32 cue_freq{0.0f};
+    f32 cue_phase{0.0f};
+    u32 cue_left{0};
     f32 height_scale{1.0f};
     u64 passes{};
     u32 heartbeat{};

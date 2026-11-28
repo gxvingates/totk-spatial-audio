@@ -58,6 +58,11 @@ public:
     bool IsEnabled() const {
         return enabled.load(std::memory_order_relaxed);
     }
+    /// Pending audible cue for the last toggle: 1 = turned on, 2 = turned off, 0 = none.
+    /// Consumed by the spatial sink.
+    int TakeToggleCue() {
+        return toggle_cue.exchange(0);
+    }
 
     /// Placements not refreshed for this long are treated as gone.
     static constexpr std::chrono::milliseconds PlacementTimeout{300};
@@ -91,6 +96,7 @@ private:
     std::atomic<u64> sends_dry{};
     std::atomic<u64> sends_wet{};
     std::atomic<bool> enabled{true};
+    std::atomic<int> toggle_cue{0};
     std::chrono::steady_clock::time_point last_diag{};
 
     Packet building; // producer-thread only
