@@ -193,6 +193,8 @@ struct JumpWatch {
     u32 jumps{}, updates{}, handed_back{}, entries{}, points{};
     f32 distance{}, width{-1.0f};
     bool fallback{};
+    bool vanilla{};            // left to the game's own mix for the rest of the sound's life
+    const char* reason{"no"};
 };
 std::unordered_map<u64, JumpWatch> g_jumpy;
 Clock::time_point g_jumpy_logged{};
@@ -762,7 +764,7 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
     // Direction-jump watch. Some ambience (leaves, grass) is placed from emitter points that hop
     // around the listener as you move; positioned exactly, it whips from side to side. A sound
     // whose direction jumps by more than 60 degrees three times within 2 s is left unplaced (exactly
-    // vanilla) for 30 s, refreshed while it keeps jumping.
+    // vanilla) for the rest of its life.
     // EDEN_SPATIAL_HANDBACK=0 disables the hand-back (jumps are still logged).
     {
         static const bool handback_on = [] {
@@ -782,7 +784,8 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
             j.recent[j.ri++ % j.recent.size()] = now;
             const auto oldest = *std::min_element(j.recent.begin(), j.recent.end());
             if (now - oldest < std::chrono::seconds(2)) {
-                j.handback_until = now + std::chrono::seconds(30);
+                j.vanilla = true; // for the rest of this sound's life
+                j.reason = "jumps";
             }
         }
         j.dir = dir;
@@ -793,7 +796,27 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
         j.distance = best.distance;
         j.fallback = via_fallback;
         j.width = width_seen;
-        if (handback_on && now < j.handback_until) {
+        // Enveloping ambience: three or more emitter points spread all around the listener (the
+        // average of their unit directions nearly cancels). It has no single direction, and TotK
+        // itself renders it as a steady wash, so it is left to the vanilla mix from the start.
+        if (!j.vanilla && best.n >= 3) {
+            f32 sx = 0.0f, sy = 0.0f, sz = 0.0f;
+            for (u32 k = 0; k < best.n; ++k) {
+                const auto& pt = best.pts[k];
+                const f32 l = std::sqrt(pt[0] * pt[0] + pt[1] * pt[1] + pt[2] * pt[2]);
+                if (l > 1e-4f) {
+                    sx += pt[0] / l;
+                    sy += pt[1] / l;
+                    sz += pt[2] / l;
+                }
+            }
+            const f32 r = std::sqrt(sx * sx + sy * sy + sz * sz) / static_cast<f32>(best.n);
+            if (r < 0.5f) {
+                j.vanilla = true;
+                j.reason = "surround";
+            }
+        }
+        if (handback_on && j.vanilla) {
             hand_back = true;
             ++j.handed_back;
         }
@@ -801,7 +824,7 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
             g_jumpy_logged = now;
             std::vector<std::pair<u32, u64>> top;
             for (const auto& [snd, st] : g_jumpy) {
-                if (st.jumps > 0) {
+                if (st.jumps > 0 || st.vanilla) {
                     top.emplace_back(st.jumps, snd);
                 }
             }
@@ -810,9 +833,10 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
                 const auto& st = g_jumpy[top[i].second];
                 LOG_INFO(Kernel_SVC,
                          "TotK spatial jumpy sound={:#x} jumps={} updates={} handed-back={} "
-                         "entries={} points={} dist={:.1f} src={} width={:.2f}",
+                         "entries={} points={} dist={:.1f} src={} width={:.2f} vanilla={}",
                          top[i].second, st.jumps, st.updates, st.handed_back, st.entries, st.points,
-                         st.distance, st.fallback ? "fallback" : "entries", st.width);
+                         st.distance, st.fallback ? "fallback" : "entries", st.width,
+                         st.vanilla ? st.reason : "no");
             }
             std::erase_if(g_jumpy, [&](const auto& kv) { return now - kv.second.last > std::chrono::seconds(10); });
             for (auto& [snd, st] : g_jumpy) {
