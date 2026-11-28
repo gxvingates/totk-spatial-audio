@@ -394,10 +394,10 @@ index 184d4e5..0c29131 100644
          Settings::AudioEngine::Null,
 diff --git a/src/audio_core/sink/spatial_sink.cpp b/src/audio_core/sink/spatial_sink.cpp
 new file mode 100644
-index 0000000..4e0aa11
+index 0000000..c26c69a
 --- /dev/null
 +++ b/src/audio_core/sink/spatial_sink.cpp
-@@ -0,0 +1,1286 @@
+@@ -0,0 +1,1288 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -1154,7 +1154,9 @@ index 0000000..4e0aa11
 +                (void)unstable; // spreading unstable sounds evenly sounded boxed in; see the hook
 +                // The game's own spread for this sound (near sounds and ambience are played wide
 +                // by TotK's panner), scaled by EDEN_SPATIAL_VANILLA_SPREAD.
-+                const f32 spread = std::max(std::clamp((b.spread - 0.1f) / 0.6f, 0.0f, 1.0f) *
++                // Only for multi-emitter ambience (grass, leaves): single sounds stay exact points.
++                const f32 game_spread = b.multipoint ? b.spread : 0.0f;
++                const f32 spread = std::max(std::clamp((game_spread - 0.1f) / 0.6f, 0.0f, 1.0f) *
 +                                                vanilla_spread,
 +                                            (near_radius > 0.0f && len < near_radius)
 +                                                ? 1.0f - len / near_radius

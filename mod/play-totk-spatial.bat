@@ -12,8 +12,8 @@ rem   EDEN_SPATIAL_DECORRELATION      0-0.7 spaciousness of big multi-point soun
 rem                                   (waterfalls, rivers); 0 = off, 0.45 = old default
 rem   EDEN_SPATIAL_REAR_WIDTH         0-1, keeps sounds behind you apart by pushing them out
 rem                                   toward the rear speakers; 0 = exact directions
-rem   EDEN_SPATIAL_VANILLA_SPREAD     0-1, keep TotK's own spread (near sounds and ambience are
-rem                                   played wide by the game); 0 = every sound a sharp point
+rem   EDEN_SPATIAL_VANILLA_SPREAD     0-1, how much of TotK's own spread multi-emitter ambience
+rem                                   (grass, leaves) keeps; single sounds are always exact
 rem   EDEN_SPATIAL_NEAR               meters; sounds closer than this surround you instead
 rem                                   of pointing (stops near-camera sounds flicking around)
 rem   EDEN_SPATIAL_HANDBACK           1 = (experimental, misfires) sounds whose direction jumps

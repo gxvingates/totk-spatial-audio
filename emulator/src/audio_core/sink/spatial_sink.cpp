@@ -754,7 +754,9 @@ private:
                 (void)unstable; // spreading unstable sounds evenly sounded boxed in; see the hook
                 // The game's own spread for this sound (near sounds and ambience are played wide
                 // by TotK's panner), scaled by EDEN_SPATIAL_VANILLA_SPREAD.
-                const f32 spread = std::max(std::clamp((b.spread - 0.1f) / 0.6f, 0.0f, 1.0f) *
+                // Only for multi-emitter ambience (grass, leaves): single sounds stay exact points.
+                const f32 game_spread = b.multipoint ? b.spread : 0.0f;
+                const f32 spread = std::max(std::clamp((game_spread - 0.1f) / 0.6f, 0.0f, 1.0f) *
                                                 vanilla_spread,
                                             (near_radius > 0.0f && len < near_radius)
                                                 ? 1.0f - len / near_radius

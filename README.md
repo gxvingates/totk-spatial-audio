@@ -67,7 +67,7 @@ top of the launcher.
 ### To do: real spatial audio first
 
 - [x] Decompiled TotK's bin panner: near sounds and ambience are played wide on purpose
-- [x] Each sound's spread and 5.1 shape measured live from the game's own pan, used in the bed
+- [x] Game-measured spread applied to multi-emitter ambience only (applying it to every sound made the world sound like vanilla)
 - [ ] Leaves/grass ambience: confirm the game-measured spread fixes the whirl
 - [ ] Overhead sounds on headphones: further polish of the remaining tint
 - [ ] Waterfalls behind you: keep two sources apart without exaggerating directions
