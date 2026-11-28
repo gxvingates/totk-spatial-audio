@@ -187,6 +187,64 @@ private:
     bool active{false};
 };
 
+/// Rear timbral compensation for binaural (headphone) rendering. Generic HRTFs dull sources
+/// behind the listener (high roll-off, upper-mid dip); this counter-EQ rises with how far behind
+/// the object is: a high shelf at 5 kHz plus a presence peak at 2.8 kHz. Direction is unchanged.
+class RearCompensation {
+public:
+    void Process(f32* data, u32 frames, f32 rear, f32 max_db) {
+        const f32 amount = std::clamp(rear, 0.0f, 1.0f) * max_db;
+        // Smooth the amount so objects swinging behind don't click.
+        smoothed += (amount - smoothed) * 0.25f;
+        if (smoothed < 0.05f) {
+            return;
+        }
+        if (std::abs(smoothed - last_db) > 0.05f) {
+            last_db = smoothed;
+            shelf.SetHighShelf(5000.0f, last_db);
+            peak.SetPeak(2800.0f, 1.0f, last_db * 0.6f);
+        }
+        for (u32 n = 0; n < frames; ++n) {
+            data[n] = peak.Tick(shelf.Tick(data[n]));
+        }
+    }
+
+private:
+    struct Biquad {
+        f32 b0{1}, b1{}, b2{}, a1{}, a2{}, z1{}, z2{};
+        f32 Tick(f32 x) {
+            const f32 y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            return y;
+        }
+        void Set(f32 nb0, f32 nb1, f32 nb2, f32 na0, f32 na1, f32 na2) {
+            b0 = nb0 / na0; b1 = nb1 / na0; b2 = nb2 / na0; a1 = na1 / na0; a2 = na2 / na0;
+        }
+        // RBJ audio-EQ cookbook.
+        void SetHighShelf(f32 f0, f32 db) {
+            const f32 A = std::pow(10.0f, db / 40.0f);
+            const f32 w = 2.0f * std::numbers::pi_v<f32> * f0 / 48000.0f;
+            const f32 c = std::cos(w), sn = std::sin(w);
+            const f32 alpha = sn / 2.0f * std::sqrt(2.0f); // S = 1
+            const f32 sq = 2.0f * std::sqrt(A) * alpha;
+            Set(A * ((A + 1) + (A - 1) * c + sq), -2 * A * ((A - 1) + (A + 1) * c),
+                A * ((A + 1) + (A - 1) * c - sq), (A + 1) - (A - 1) * c + sq,
+                2 * ((A - 1) - (A + 1) * c), (A + 1) - (A - 1) * c - sq);
+        }
+        void SetPeak(f32 f0, f32 q, f32 db) {
+            const f32 A = std::pow(10.0f, db / 40.0f);
+            const f32 w = 2.0f * std::numbers::pi_v<f32> * f0 / 48000.0f;
+            const f32 alpha = std::sin(w) / (2.0f * q);
+            const f32 c = std::cos(w);
+            Set(1 + alpha * A, -2 * c, 1 - alpha * A, 1 + alpha / A, -2 * c, 1 - alpha / A);
+        }
+    };
+    Biquad shelf, peak;
+    f32 smoothed{0.0f};
+    f32 last_db{-100.0f};
+};
+
 class SpatialSinkStream final : public SinkStream {
 public:
     SpatialSinkStream(Host& host, StreamType type_, u32 system_channels_, ComPtr<IMMDevice> device_,
@@ -204,6 +262,14 @@ public:
         solo_objects = std::getenv("EDEN_SPATIAL_SOLO") != nullptr;
         if (const char* h = std::getenv("EDEN_SPATIAL_HEIGHT")) {
             height_scale = std::clamp(static_cast<f32>(std::atof(h)), 0.0f, 20.0f);
+        }
+        //   EDEN_SPATIAL_REAR_EQ=n   rear timbral compensation for headphones, max boost in dB
+        //                            (0 disables; use 0 on real speakers)
+        if (const char* r = std::getenv("EDEN_SPATIAL_REAR_EQ")) {
+            rear_eq_db = std::clamp(static_cast<f32>(std::atof(r)), 0.0f, 12.0f);
+            if (owns_objects) {
+                LOG_INFO(Audio_Sink, "Spatial: rear compensation up to +{:.1f} dB", rear_eq_db);
+            }
         }
         //   EDEN_SPATIAL_OBJECT_DB=n  trim applied to every object's volume, in dB
         if (const char* g = std::getenv("EDEN_SPATIAL_OBJECT_DB")) {
@@ -543,6 +609,14 @@ private:
                     }
                     dit->second.Process(out, frames);
                 }
+                if (rear_eq_db > 0.0f) {
+                    // Positions are listener-relative with -z forward: behind means z > 0.
+                    const f32 len = std::sqrt(p.position[0] * p.position[0] +
+                                              p.position[1] * p.position[1] +
+                                              p.position[2] * p.position[2]);
+                    const f32 rear = len > 1e-3f ? p.position[2] / len : 0.0f;
+                    rear_eq[p.key].Process(out, frames, rear, rear_eq_db);
+                }
             }
         }
 
@@ -554,6 +628,7 @@ private:
                 }
                 it->second.object->SetEndOfStream(0);
                 decorrelators.erase(it->first);
+                rear_eq.erase(it->first);
                 it = objects.erase(it);
             } else {
                 ++it;
@@ -653,6 +728,7 @@ private:
     std::array<std::array<f32, 3>, OverflowSpeakers.size()> speaker_vectors{};
     std::unordered_map<u64, ActiveObject> objects;
     std::unordered_map<u64, Decorrelator> decorrelators;
+    std::unordered_map<u64, RearCompensation> rear_eq;
     std::vector<Pending> pending;
     std::vector<s16> bed;
     std::vector<f32> overflow_mix;
@@ -661,6 +737,7 @@ private:
     HANDLE event{};
     bool solo_objects{false};
     f32 object_gain{1.0f};
+    f32 rear_eq_db{0.0f};
     bool f3_was_down{false};
     f32 cue_freq{0.0f};
     f32 cue_phase{0.0f};
