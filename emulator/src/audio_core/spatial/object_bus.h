@@ -32,6 +32,9 @@ struct Placement {
     /// keeps bed_share (object_share^2 + bed_share^2 = 1). Point sources: 1 / 0.
     f32 object_share{1.0f};
     f32 bed_share{0.0f};
+    /// Filled by the bus from the game's own 5.1 pan of this voice (see SetVanillaPan).
+    f32 vanilla_spread{0.0f};
+    std::array<f32, 5> vanilla_shape{};
     f32 volume{1.0f};
     f32 priority{0.0f};
     /// Bumped by the plugin each time the voice slot starts a new sound, so a reused
@@ -60,6 +63,10 @@ public:
     /// Overall dry gain the game requested for this voice (from its mix volumes), applied as
     /// the object's volume so TotK's distance attenuation and mix levels are preserved.
     void SetGain(u32 voice_id, f32 gain);
+    /// The game's own dry pan for this voice this frame (its mix volumes on the dry bus,
+    /// `count` of them: 6 = FL FR FC LFE SL SR, 2 = stereo). Used to measure how wide TotK
+    /// itself renders the sound, and with what shape.
+    void SetVanillaPan(u32 voice_id, std::span<const f32> volumes, u32 count);
     /// Fraction of the game's dry pan to keep for a placed voice (0 for point sources).
     f32 GetBedShare(u32 voice_id) const;
 
@@ -118,6 +125,12 @@ private:
     mutable std::shared_mutex placement_mutex;
     std::unordered_map<u32, Placement> placements;
     std::unordered_map<u32, f32> gains;
+    struct VanillaPan {
+        f32 spread{0.0f};
+        std::array<f32, 5> shape{};
+        bool fresh{true};
+    };
+    std::unordered_map<u32, VanillaPan> vanilla_pans;
     std::atomic<u64> placed_mono{};
     std::atomic<u64> placed_multi{};
     std::atomic<u64> sends_dry{};

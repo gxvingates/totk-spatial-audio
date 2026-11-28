@@ -32,6 +32,10 @@ struct ObjectBlock {
     bool diffuse{false};
     /// One of several emitter points of the same sound (key bits 60-61 = point slot).
     bool multipoint{false};
+    /// How spread out TotK's own panner plays this sound (0 = a point, 1 = all around), measured
+    /// from the game's 5.1 mix volumes, and that 5.1 power shape (FL FR FC SL SR, sum 1).
+    f32 spread{0.0f};
+    std::array<f32, 5> shape{};
 };
 
 /// Supplies positional audio to the spatial sink. Called on the sink's render

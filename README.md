@@ -66,7 +66,9 @@ top of the launcher.
 
 ### To do: real spatial audio first
 
-- [ ] Leaves/grass ambience: confirm the smoothed directional distribution (bed + hybrid) fixes the whirl
+- [x] Decompiled TotK's bin panner: near sounds and ambience are played wide on purpose
+- [x] Each sound's spread and 5.1 shape measured live from the game's own pan, used in the bed
+- [ ] Leaves/grass ambience: confirm the game-measured spread fixes the whirl
 - [ ] Overhead sounds on headphones: further polish of the remaining tint
 - [ ] Waterfalls behind you: keep two sources apart without exaggerating directions
 - [ ] Test objects and hybrid modes on the 7.1.4 home theater (AV Receiver over HDMI, rear EQ 0)

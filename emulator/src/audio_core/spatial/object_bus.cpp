@@ -4,6 +4,7 @@
 #include "audio_core/spatial/object_bus.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "common/logging.h"
 
@@ -110,16 +111,82 @@ void ObjectBus::SetGain(u32 voice_id, f32 gain) {
     gains[voice_id] = gain;
 }
 
+void ObjectBus::SetVanillaPan(u32 voice_id, std::span<const f32> v, u32 count) {
+    // TotK 5.1 layout as speaker azimuths (degrees, +right): FL FR FC SL SR.
+    static constexpr std::array<f32, 5> az{-30.0f, 30.0f, 0.0f, -110.0f, 110.0f};
+    std::array<f32, 5> p{};
+    if (count >= 6 && v.size() >= 6) {
+        p = {v[0] * v[0], v[1] * v[1], v[2] * v[2], v[4] * v[4], v[5] * v[5]};
+    } else if (count == 2 && v.size() >= 2) {
+        p = {v[0] * v[0], v[1] * v[1], 0.0f, 0.0f, 0.0f};
+    } else {
+        return;
+    }
+    f32 total = 0.0f;
+    for (const f32 x : p) {
+        total += x;
+    }
+    if (total < 1e-10f) {
+        return;
+    }
+    constexpr f32 rad = 3.14159265f / 180.0f;
+    f32 sx = 0.0f, sz = 0.0f;
+    for (std::size_t i = 0; i < p.size(); ++i) {
+        p[i] /= total;
+        sx += p[i] * std::sin(az[i] * rad);
+        sz += p[i] * std::cos(az[i] * rad);
+    }
+    const f32 r = std::sqrt(sx * sx + sz * sz);
+    f32 raw = 0.0f;
+    if (count >= 6) {
+        // Concentration a pairwise-panned point at the same azimuth would have: anything
+        // lower is spread the game added on purpose (near sounds, ambience, wide emitters).
+        const f32 a = std::atan2(sx, sz) / rad;
+        static constexpr std::array<f32, 6> ring{-110.0f, -30.0f, 0.0f, 30.0f, 110.0f, 250.0f};
+        f32 r_pt = 1.0f;
+        for (std::size_t i = 0; i + 1 < ring.size(); ++i) {
+            f32 x = a;
+            if (x < ring[0]) {
+                x += 360.0f;
+            }
+            if (x >= ring[i] && x <= ring[i + 1]) {
+                const f32 f = (x - ring[i]) / (ring[i + 1] - ring[i]);
+                const f32 c = std::cos(f * 1.5707963f), s = std::sin(f * 1.5707963f);
+                const f32 qx = c * c * std::sin(ring[i] * rad) + s * s * std::sin(ring[i + 1] * rad);
+                const f32 qz = c * c * std::cos(ring[i] * rad) + s * s * std::cos(ring[i + 1] * rad);
+                r_pt = std::sqrt(qx * qx + qz * qz);
+                break;
+            }
+        }
+        raw = std::clamp(1.0f - r / std::max(r_pt, 1e-3f), 0.0f, 1.0f);
+    }
+    std::unique_lock lk{placement_mutex};
+    auto& vp = vanilla_pans[voice_id];
+    if (vp.fresh) {
+        vp.spread = raw;
+        vp.shape = p;
+        vp.fresh = false;
+    } else {
+        // ~100 ms smoothing at the renderer's 5 ms frames.
+        vp.spread += (raw - vp.spread) * 0.05f;
+        for (std::size_t i = 0; i < p.size(); ++i) {
+            vp.shape[i] += (p[i] - vp.shape[i]) * 0.05f;
+        }
+    }
+}
+
 void ObjectBus::ClearPlacement(u32 voice_id) {
     std::unique_lock lk{placement_mutex};
     placements.erase(voice_id);
     gains.erase(voice_id);
+    vanilla_pans.erase(voice_id);
 }
 
 void ObjectBus::ClearAllPlacements() {
     std::unique_lock lk{placement_mutex};
     placements.clear();
     gains.clear();
+    vanilla_pans.clear();
 }
 
 bool ObjectBus::IsPlaced(u32 voice_id) const {
@@ -144,6 +211,10 @@ void ObjectBus::Write(u32 voice_id, std::span<const s32> mix_samples) {
         placement = it->second;
         const auto g = gains.find(voice_id);
         placement.volume = (g != gains.end() ? g->second : 1.0f) * placement.object_share;
+        if (const auto vp = vanilla_pans.find(voice_id); vp != vanilla_pans.end()) {
+            placement.vanilla_spread = vp->second.spread;
+            placement.vanilla_shape = vp->second.shape;
+        }
     }
     Entry entry{
         .key = (static_cast<u64>(placement.serial) << 32) | voice_id,
@@ -174,6 +245,15 @@ void ObjectBus::EndFrame(u32 session_id, u32 sample_count) {
                  sends_wet.exchange(0), max_depth, dropped_packets);
         max_depth = 0;
         dropped_packets = 0;
+        u32 sharp = 0, mid = 0, wide = 0;
+        {
+            std::shared_lock lk{placement_mutex};
+            for (const auto& [id, vp] : vanilla_pans) {
+                (vp.spread < 0.2f ? sharp : vp.spread < 0.6f ? mid : wide)++;
+            }
+        }
+        LOG_INFO(Audio_Sink, "Spatial bus 5s: TotK pan spread of placed voices: point={} mid={} wide={}",
+                 sharp, mid, wide);
     }
     {
         std::scoped_lock lk{queue_mutex};
@@ -231,6 +311,8 @@ void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
                 .priority = placement.priority,
                 .samples = scratch[key],
                 .diffuse = placement.object_share < 0.99f,
+                .spread = placement.vanilla_spread,
+                .shape = placement.vanilla_shape,
             });
             continue;
         }
@@ -247,6 +329,8 @@ void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
                 .samples = scratch[key],
                 .diffuse = true,
                 .multipoint = true,
+                .spread = placement.vanilla_spread,
+                .shape = placement.vanilla_shape,
             });
         }
     }

@@ -247,3 +247,16 @@ Demo switches: `EDEN_SPATIAL_SOLO=1` (mute the bed) and `EDEN_SPATIAL_HEIGHT=n` 
   For object voices, sends to buses carrying Aux/Delay/Reverb/I3dl2Reverb (enabled or not) are
   kept exactly as the game set them. Only the dry bus is replaced by the object, whose volume is
   the dry destination's `sqrt(sum gain^2)`.
+
+
+## How TotK spreads sounds (FUN_71009c9268, 1.0.0)
+
+The bin builder walks the entry's occupied angular bins (entry+0x28 mask, entry+1 bin count;
+bins are listener-relative azimuth slices, bin = azimuth / (360 / count), confirmed from logs).
+For each bin it asks the 5.1 panner (vtable +0x10) for gains at the bin's angle with a spread of
+`clamp(max(1 - min(d, R) / R, entry+0x1c) + param_1, 0, 1)`, where d is the bin's distance
+(+0x34 within the bin record) and R a per-listener radius from a global config chain. Bin gains
+(+0x30 times entry+4) are combined per channel with max. So near sounds and ambience are played
+wide on purpose. The spatial build reads the result of this, the voice's dry 5.1 mix volumes, in
+the command generator, measures its spread (how much less concentrated it is than a pairwise
+point at the same azimuth) and gives the spread part of the bed pan that same 5.1 shape.

@@ -78,7 +78,7 @@ index ca6a236..e0bede9 100644
      GenerateEnd<VolumeRampCommand>(cmd);
  }
 diff --git a/src/audio_core/renderer/command/command_generator.cpp b/src/audio_core/renderer/command/command_generator.cpp
-index 44f2665..24297f3 100644
+index 44f2665..8c5e2dc 100644
 --- a/src/audio_core/renderer/command/command_generator.cpp
 +++ b/src/audio_core/renderer/command/command_generator.cpp
 @@ -4,6 +4,12 @@
@@ -107,7 +107,7 @@ index 44f2665..24297f3 100644
  #include "audio_core/renderer/performance/entry_aspect.h"
  #include "audio_core/renderer/sink/device_sink_info.h"
  #include "audio_core/renderer/sink/sink_context.h"
-@@ -234,7 +243,97 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
+@@ -234,7 +243,104 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
  
          voice_info.prev_volume = voice_info.volume;
  
@@ -122,6 +122,7 @@ index 44f2665..24297f3 100644
 +            Spatial::ObjectBus::Get().IsPlaced(voice_info.node_id)) {
 +            f32 dry_power{0.0f};
 +            MixInfo* dry_mix{nullptr};
++            std::span<const f32> dry_volumes{};
 +            // Wide sounds keep part of TotK's own dry pan alongside the object.
 +            const f32 bed_share{Spatial::ObjectBus::Get().GetBedShare(voice_info.node_id)};
 +            const auto keep_dry_scaled = [&](std::span<const f32> vol, std::span<const f32> prev,
@@ -174,6 +175,7 @@ index 44f2665..24297f3 100644
 +                                    if (p >= dry_power) {
 +                                        dry_power = p;
 +                                        dry_mix = mix_info;
++                                        dry_volumes = destination->GetMixVolume();
 +                                    }
 +                                }
 +                            }
@@ -196,17 +198,22 @@ index 44f2665..24297f3 100644
 +                                    mix_info);
 +                    dry_power = sum_sq(channel_resource.mix_volumes);
 +                    dry_mix = mix_info;
++                    dry_volumes = channel_resource.mix_volumes;
 +                }
 +                channel_resource.prev_mix_volumes = channel_resource.mix_volumes;
 +            }
 +            Spatial::ObjectBus::Get().SetGain(voice_info.node_id,
 +                                              std::sqrt(dry_power) * DryChainGain(dry_mix));
++            if (dry_mix != nullptr) {
++                Spatial::ObjectBus::Get().SetVanillaPan(
++                    voice_info.node_id, dry_volumes, static_cast<u32>(dry_mix->buffer_count));
++            }
 +            Spatial::ObjectBus::Get().CountSends(n_dry, n_wet);
 +        } else if (voice_info.mix_id == UnusedMixId) {
              if (voice_info.splitter_id != UnusedSplitterId) {
                  auto i{channel};
                  auto destination{splitter_context.GetDestinationData(voice_info.splitter_id, i)};
-@@ -275,7 +374,81 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
+@@ -275,7 +381,81 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
      }
  }
  
@@ -387,10 +394,10 @@ index 184d4e5..0c29131 100644
          Settings::AudioEngine::Null,
 diff --git a/src/audio_core/sink/spatial_sink.cpp b/src/audio_core/sink/spatial_sink.cpp
 new file mode 100644
-index 0000000..5c23000
+index 0000000..4e0aa11
 --- /dev/null
 +++ b/src/audio_core/sink/spatial_sink.cpp
-@@ -0,0 +1,1251 @@
+@@ -0,0 +1,1286 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -722,6 +729,11 @@ index 0000000..5c23000
 +        }
 +        //   EDEN_SPATIAL_NEAR=m  sounds closer than this spread around you instead of pointing
 +        //                        (a source at the listener has no meaningful direction)
++        //   EDEN_SPATIAL_VANILLA_SPREAD=k  0..1, how much of TotK's own spread (near sounds,
++        //                                ambience) is kept; 0 = every sound a sharp point
++        if (const char* v = std::getenv("EDEN_SPATIAL_VANILLA_SPREAD")) {
++            vanilla_spread = std::clamp(static_cast<f32>(std::atof(v)), 0.0f, 1.0f);
++        }
 +        if (const char* n = std::getenv("EDEN_SPATIAL_NEAR")) {
 +            near_radius = std::clamp(static_cast<f32>(std::atof(n)), 0.0f, 5.0f);
 +        }
@@ -1066,6 +1078,7 @@ index 0000000..5c23000
 +        f32 spread{0.0f};
 +        bool diffuse{false};
 +        bool multipoint{false};
++        std::array<f32, 5> shape{};
 +    };
 +
 +    /// Glides each sound's direction toward its latest position (~40 ms time constant) so
@@ -1139,9 +1152,13 @@ index 0000000..5c23000
 +                const f32 len = std::sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]);
 +                // Near field: blend from pointing to surrounding as the sound reaches the listener.
 +                (void)unstable; // spreading unstable sounds evenly sounded boxed in; see the hook
-+                const f32 spread = (near_radius > 0.0f && len < near_radius)
-+                                       ? 1.0f - len / near_radius
-+                                       : 0.0f;
++                // The game's own spread for this sound (near sounds and ambience are played wide
++                // by TotK's panner), scaled by EDEN_SPATIAL_VANILLA_SPREAD.
++                const f32 spread = std::max(std::clamp((b.spread - 0.1f) / 0.6f, 0.0f, 1.0f) *
++                                                vanilla_spread,
++                                            (near_radius > 0.0f && len < near_radius)
++                                                ? 1.0f - len / near_radius
++                                                : 0.0f);
 +                if (rear_width > 0.0f && len > 1e-3f && pos[2] > 0.0f) {
 +                    // Rear hemisphere: d = degrees off dead-behind, warped d' = 90 (d/90)^k.
 +                    const f32 hz = std::sqrt(pos[0] * pos[0] + pos[2] * pos[2]);
@@ -1162,7 +1179,8 @@ index 0000000..5c23000
 +                }
 +                pending.push_back(Pending{b.key, pos, b.volume, b.priority,
 +                                          {b.samples.begin(), b.samples.begin() + frames},
-+                                          spread, b.diffuse || spread > 0.3f, b.multipoint});
++                                          spread, b.diffuse || spread > 0.3f, b.multipoint,
++                                          b.shape});
 +            });
 +        }
 +
@@ -1191,7 +1209,7 @@ index 0000000..5c23000
 +                if (p.multipoint) {
 +                    const u64 base = p.key & ~(3ull << 60);
 +                    auto& d = dist_now[base];
-+                    const auto g = ComputeGains(p.position, p.spread);
++                    const auto g = ComputeGains(p.position, p.spread, p.shape);
 +                    const f32 v = std::max(p.volume * object_gain, 0.0f);
 +                    for (std::size_t i = 0; i < g.size(); ++i) {
 +                        d.power[i] += g[i] * g[i] * v * v;
@@ -1285,7 +1303,7 @@ index 0000000..5c23000
 +    /// only below the horizon); within each ring the sound pans constant-power between the two
 +    /// speakers either side of its azimuth.
 +    void PanToStatics(const Pending& p, u32 frames) {
-+        const auto gains = ComputeGains(p.position, p.spread);
++        const auto gains = ComputeGains(p.position, p.spread, p.shape);
 +        MixGains(p, gains, frames);
 +    }
 +
@@ -1343,7 +1361,8 @@ index 0000000..5c23000
 +    }
 +
 +    /// Layered pairwise gains (unit power) for a direction, with optional near-field spread.
-+    std::array<f32, 11> ComputeGains(const Spatial::Position& position, f32 spread) const {
++    std::array<f32, 11> ComputeGains(const Spatial::Position& position, f32 spread,
++                                     const std::array<f32, 5>& shape) const {
 +        constexpr f32 pi = std::numbers::pi_v<f32>;
 +        const f32 x = position[0], y = position[1], z = position[2];
 +        const f32 horiz = std::sqrt(x * x + z * z);
@@ -1384,10 +1403,32 @@ index 0000000..5c23000
 +        pan_ring(ear, pointed * std::cos(t * pi / 2.0f));
 +        pan_ring(top, pointed * std::sin(t * pi / 2.0f));
 +        if (spread > 0.0f) {
-+            // Even, constant-power spread over the ear-level ring.
-+            const f32 each = spread / std::sqrt(static_cast<f32>(ear.size()));
-+            for (const auto& [a, s] : ear) {
-+                gains[s] += each;
++            f32 shape_total = 0.0f;
++            for (const f32 x : shape) {
++                shape_total += x;
++            }
++            if (shape_total > 1e-6f) {
++                // Spread part takes the shape of TotK's own 5.1 pan (power). Its surrounds sit
++                // near 110 degrees: split them between our side (90) and back (150) speakers.
++                std::array<f32, 11> wide{};
++                wide[0] = shape[0];
++                wide[1] = shape[1];
++                wide[2] = shape[2];
++                wide[3] = shape[3] * 0.7f;
++                wide[5] = shape[3] * 0.3f;
++                wide[4] = shape[4] * 0.7f;
++                wide[6] = shape[4] * 0.3f;
++                // Combine in power so the total stays 1 at every spread.
++                for (std::size_t i = 0; i < gains.size(); ++i) {
++                    const f32 pointed_p = gains[i] * gains[i];
++                    gains[i] = std::sqrt(pointed_p + spread * spread * wide[i] / shape_total);
++                }
++            } else {
++                // No game pan available: even, constant-power spread over the ear-level ring.
++                const f32 each = spread / std::sqrt(static_cast<f32>(ear.size()));
++                for (const auto& [a, s] : ear) {
++                    gains[s] += each;
++                }
 +            }
 +        }
 +        return gains;
@@ -1532,6 +1573,7 @@ index 0000000..5c23000
 +    f32 decorrelation{0.45f};
 +    f32 rear_width{0.0f};
 +    f32 near_radius{0.75f};
++    f32 vanilla_spread{1.0f};
 +    u64 passes{};
 +    u32 heartbeat{};
 +    u64 wait_timeouts{};
@@ -1704,16 +1746,17 @@ index 0000000..c9725b5
 +} // namespace AudioCore::Sink
 diff --git a/src/audio_core/spatial/object_bus.cpp b/src/audio_core/spatial/object_bus.cpp
 new file mode 100644
-index 0000000..a88d770
+index 0000000..3750e8b
 --- /dev/null
 +++ b/src/audio_core/spatial/object_bus.cpp
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,342 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
 +#include "audio_core/spatial/object_bus.h"
 +
 +#include <algorithm>
++#include <cmath>
 +
 +#include "common/logging.h"
 +
@@ -1820,16 +1863,82 @@ index 0000000..a88d770
 +    gains[voice_id] = gain;
 +}
 +
++void ObjectBus::SetVanillaPan(u32 voice_id, std::span<const f32> v, u32 count) {
++    // TotK 5.1 layout as speaker azimuths (degrees, +right): FL FR FC SL SR.
++    static constexpr std::array<f32, 5> az{-30.0f, 30.0f, 0.0f, -110.0f, 110.0f};
++    std::array<f32, 5> p{};
++    if (count >= 6 && v.size() >= 6) {
++        p = {v[0] * v[0], v[1] * v[1], v[2] * v[2], v[4] * v[4], v[5] * v[5]};
++    } else if (count == 2 && v.size() >= 2) {
++        p = {v[0] * v[0], v[1] * v[1], 0.0f, 0.0f, 0.0f};
++    } else {
++        return;
++    }
++    f32 total = 0.0f;
++    for (const f32 x : p) {
++        total += x;
++    }
++    if (total < 1e-10f) {
++        return;
++    }
++    constexpr f32 rad = 3.14159265f / 180.0f;
++    f32 sx = 0.0f, sz = 0.0f;
++    for (std::size_t i = 0; i < p.size(); ++i) {
++        p[i] /= total;
++        sx += p[i] * std::sin(az[i] * rad);
++        sz += p[i] * std::cos(az[i] * rad);
++    }
++    const f32 r = std::sqrt(sx * sx + sz * sz);
++    f32 raw = 0.0f;
++    if (count >= 6) {
++        // Concentration a pairwise-panned point at the same azimuth would have: anything
++        // lower is spread the game added on purpose (near sounds, ambience, wide emitters).
++        const f32 a = std::atan2(sx, sz) / rad;
++        static constexpr std::array<f32, 6> ring{-110.0f, -30.0f, 0.0f, 30.0f, 110.0f, 250.0f};
++        f32 r_pt = 1.0f;
++        for (std::size_t i = 0; i + 1 < ring.size(); ++i) {
++            f32 x = a;
++            if (x < ring[0]) {
++                x += 360.0f;
++            }
++            if (x >= ring[i] && x <= ring[i + 1]) {
++                const f32 f = (x - ring[i]) / (ring[i + 1] - ring[i]);
++                const f32 c = std::cos(f * 1.5707963f), s = std::sin(f * 1.5707963f);
++                const f32 qx = c * c * std::sin(ring[i] * rad) + s * s * std::sin(ring[i + 1] * rad);
++                const f32 qz = c * c * std::cos(ring[i] * rad) + s * s * std::cos(ring[i + 1] * rad);
++                r_pt = std::sqrt(qx * qx + qz * qz);
++                break;
++            }
++        }
++        raw = std::clamp(1.0f - r / std::max(r_pt, 1e-3f), 0.0f, 1.0f);
++    }
++    std::unique_lock lk{placement_mutex};
++    auto& vp = vanilla_pans[voice_id];
++    if (vp.fresh) {
++        vp.spread = raw;
++        vp.shape = p;
++        vp.fresh = false;
++    } else {
++        // ~100 ms smoothing at the renderer's 5 ms frames.
++        vp.spread += (raw - vp.spread) * 0.05f;
++        for (std::size_t i = 0; i < p.size(); ++i) {
++            vp.shape[i] += (p[i] - vp.shape[i]) * 0.05f;
++        }
++    }
++}
++
 +void ObjectBus::ClearPlacement(u32 voice_id) {
 +    std::unique_lock lk{placement_mutex};
 +    placements.erase(voice_id);
 +    gains.erase(voice_id);
++    vanilla_pans.erase(voice_id);
 +}
 +
 +void ObjectBus::ClearAllPlacements() {
 +    std::unique_lock lk{placement_mutex};
 +    placements.clear();
 +    gains.clear();
++    vanilla_pans.clear();
 +}
 +
 +bool ObjectBus::IsPlaced(u32 voice_id) const {
@@ -1854,6 +1963,10 @@ index 0000000..a88d770
 +        placement = it->second;
 +        const auto g = gains.find(voice_id);
 +        placement.volume = (g != gains.end() ? g->second : 1.0f) * placement.object_share;
++        if (const auto vp = vanilla_pans.find(voice_id); vp != vanilla_pans.end()) {
++            placement.vanilla_spread = vp->second.spread;
++            placement.vanilla_shape = vp->second.shape;
++        }
 +    }
 +    Entry entry{
 +        .key = (static_cast<u64>(placement.serial) << 32) | voice_id,
@@ -1884,6 +1997,15 @@ index 0000000..a88d770
 +                 sends_wet.exchange(0), max_depth, dropped_packets);
 +        max_depth = 0;
 +        dropped_packets = 0;
++        u32 sharp = 0, mid = 0, wide = 0;
++        {
++            std::shared_lock lk{placement_mutex};
++            for (const auto& [id, vp] : vanilla_pans) {
++                (vp.spread < 0.2f ? sharp : vp.spread < 0.6f ? mid : wide)++;
++            }
++        }
++        LOG_INFO(Audio_Sink, "Spatial bus 5s: TotK pan spread of placed voices: point={} mid={} wide={}",
++                 sharp, mid, wide);
 +    }
 +    {
 +        std::scoped_lock lk{queue_mutex};
@@ -1941,6 +2063,8 @@ index 0000000..a88d770
 +                .priority = placement.priority,
 +                .samples = scratch[key],
 +                .diffuse = placement.object_share < 0.99f,
++                .spread = placement.vanilla_spread,
++                .shape = placement.vanilla_shape,
 +            });
 +            continue;
 +        }
@@ -1957,6 +2081,8 @@ index 0000000..a88d770
 +                .samples = scratch[key],
 +                .diffuse = true,
 +                .multipoint = true,
++                .spread = placement.vanilla_spread,
++                .shape = placement.vanilla_shape,
 +            });
 +        }
 +    }
@@ -1968,10 +2094,10 @@ index 0000000..a88d770
 +} // namespace AudioCore::Spatial
 diff --git a/src/audio_core/spatial/object_bus.h b/src/audio_core/spatial/object_bus.h
 new file mode 100644
-index 0000000..243ee35
+index 0000000..e14c052
 --- /dev/null
 +++ b/src/audio_core/spatial/object_bus.h
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,153 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -2006,6 +2132,9 @@ index 0000000..243ee35
 +    /// keeps bed_share (object_share^2 + bed_share^2 = 1). Point sources: 1 / 0.
 +    f32 object_share{1.0f};
 +    f32 bed_share{0.0f};
++    /// Filled by the bus from the game's own 5.1 pan of this voice (see SetVanillaPan).
++    f32 vanilla_spread{0.0f};
++    std::array<f32, 5> vanilla_shape{};
 +    f32 volume{1.0f};
 +    f32 priority{0.0f};
 +    /// Bumped by the plugin each time the voice slot starts a new sound, so a reused
@@ -2034,6 +2163,10 @@ index 0000000..243ee35
 +    /// Overall dry gain the game requested for this voice (from its mix volumes), applied as
 +    /// the object's volume so TotK's distance attenuation and mix levels are preserved.
 +    void SetGain(u32 voice_id, f32 gain);
++    /// The game's own dry pan for this voice this frame (its mix volumes on the dry bus,
++    /// `count` of them: 6 = FL FR FC LFE SL SR, 2 = stereo). Used to measure how wide TotK
++    /// itself renders the sound, and with what shape.
++    void SetVanillaPan(u32 voice_id, std::span<const f32> volumes, u32 count);
 +    /// Fraction of the game's dry pan to keep for a placed voice (0 for point sources).
 +    f32 GetBedShare(u32 voice_id) const;
 +
@@ -2092,6 +2225,12 @@ index 0000000..243ee35
 +    mutable std::shared_mutex placement_mutex;
 +    std::unordered_map<u32, Placement> placements;
 +    std::unordered_map<u32, f32> gains;
++    struct VanillaPan {
++        f32 spread{0.0f};
++        std::array<f32, 5> shape{};
++        bool fresh{true};
++    };
++    std::unordered_map<u32, VanillaPan> vanilla_pans;
 +    std::atomic<u64> placed_mono{};
 +    std::atomic<u64> placed_multi{};
 +    std::atomic<u64> sends_dry{};
@@ -2114,10 +2253,10 @@ index 0000000..243ee35
 +} // namespace AudioCore::Spatial
 diff --git a/src/audio_core/spatial/object_source.h b/src/audio_core/spatial/object_source.h
 new file mode 100644
-index 0000000..c9e0230
+index 0000000..00be67a
 --- /dev/null
 +++ b/src/audio_core/spatial/object_source.h
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,54 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -2152,6 +2291,10 @@ index 0000000..c9e0230
 +    bool diffuse{false};
 +    /// One of several emitter points of the same sound (key bits 60-61 = point slot).
 +    bool multipoint{false};
++    /// How spread out TotK's own panner plays this sound (0 = a point, 1 = all around), measured
++    /// from the game's 5.1 mix volumes, and that 5.1 power shape (FL FR FC SL SR, sum 1).
++    f32 spread{0.0f};
++    std::array<f32, 5> shape{};
 +};
 +
 +/// Supplies positional audio to the spatial sink. Called on the sink's render

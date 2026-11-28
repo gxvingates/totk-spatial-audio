@@ -329,6 +329,11 @@ public:
         }
         //   EDEN_SPATIAL_NEAR=m  sounds closer than this spread around you instead of pointing
         //                        (a source at the listener has no meaningful direction)
+        //   EDEN_SPATIAL_VANILLA_SPREAD=k  0..1, how much of TotK's own spread (near sounds,
+        //                                ambience) is kept; 0 = every sound a sharp point
+        if (const char* v = std::getenv("EDEN_SPATIAL_VANILLA_SPREAD")) {
+            vanilla_spread = std::clamp(static_cast<f32>(std::atof(v)), 0.0f, 1.0f);
+        }
         if (const char* n = std::getenv("EDEN_SPATIAL_NEAR")) {
             near_radius = std::clamp(static_cast<f32>(std::atof(n)), 0.0f, 5.0f);
         }
@@ -673,6 +678,7 @@ private:
         f32 spread{0.0f};
         bool diffuse{false};
         bool multipoint{false};
+        std::array<f32, 5> shape{};
     };
 
     /// Glides each sound's direction toward its latest position (~40 ms time constant) so
@@ -746,9 +752,13 @@ private:
                 const f32 len = std::sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]);
                 // Near field: blend from pointing to surrounding as the sound reaches the listener.
                 (void)unstable; // spreading unstable sounds evenly sounded boxed in; see the hook
-                const f32 spread = (near_radius > 0.0f && len < near_radius)
-                                       ? 1.0f - len / near_radius
-                                       : 0.0f;
+                // The game's own spread for this sound (near sounds and ambience are played wide
+                // by TotK's panner), scaled by EDEN_SPATIAL_VANILLA_SPREAD.
+                const f32 spread = std::max(std::clamp((b.spread - 0.1f) / 0.6f, 0.0f, 1.0f) *
+                                                vanilla_spread,
+                                            (near_radius > 0.0f && len < near_radius)
+                                                ? 1.0f - len / near_radius
+                                                : 0.0f);
                 if (rear_width > 0.0f && len > 1e-3f && pos[2] > 0.0f) {
                     // Rear hemisphere: d = degrees off dead-behind, warped d' = 90 (d/90)^k.
                     const f32 hz = std::sqrt(pos[0] * pos[0] + pos[2] * pos[2]);
@@ -769,7 +779,8 @@ private:
                 }
                 pending.push_back(Pending{b.key, pos, b.volume, b.priority,
                                           {b.samples.begin(), b.samples.begin() + frames},
-                                          spread, b.diffuse || spread > 0.3f, b.multipoint});
+                                          spread, b.diffuse || spread > 0.3f, b.multipoint,
+                                          b.shape});
             });
         }
 
@@ -798,7 +809,7 @@ private:
                 if (p.multipoint) {
                     const u64 base = p.key & ~(3ull << 60);
                     auto& d = dist_now[base];
-                    const auto g = ComputeGains(p.position, p.spread);
+                    const auto g = ComputeGains(p.position, p.spread, p.shape);
                     const f32 v = std::max(p.volume * object_gain, 0.0f);
                     for (std::size_t i = 0; i < g.size(); ++i) {
                         d.power[i] += g[i] * g[i] * v * v;
@@ -892,7 +903,7 @@ private:
     /// only below the horizon); within each ring the sound pans constant-power between the two
     /// speakers either side of its azimuth.
     void PanToStatics(const Pending& p, u32 frames) {
-        const auto gains = ComputeGains(p.position, p.spread);
+        const auto gains = ComputeGains(p.position, p.spread, p.shape);
         MixGains(p, gains, frames);
     }
 
@@ -950,7 +961,8 @@ private:
     }
 
     /// Layered pairwise gains (unit power) for a direction, with optional near-field spread.
-    std::array<f32, 11> ComputeGains(const Spatial::Position& position, f32 spread) const {
+    std::array<f32, 11> ComputeGains(const Spatial::Position& position, f32 spread,
+                                     const std::array<f32, 5>& shape) const {
         constexpr f32 pi = std::numbers::pi_v<f32>;
         const f32 x = position[0], y = position[1], z = position[2];
         const f32 horiz = std::sqrt(x * x + z * z);
@@ -991,10 +1003,32 @@ private:
         pan_ring(ear, pointed * std::cos(t * pi / 2.0f));
         pan_ring(top, pointed * std::sin(t * pi / 2.0f));
         if (spread > 0.0f) {
-            // Even, constant-power spread over the ear-level ring.
-            const f32 each = spread / std::sqrt(static_cast<f32>(ear.size()));
-            for (const auto& [a, s] : ear) {
-                gains[s] += each;
+            f32 shape_total = 0.0f;
+            for (const f32 x : shape) {
+                shape_total += x;
+            }
+            if (shape_total > 1e-6f) {
+                // Spread part takes the shape of TotK's own 5.1 pan (power). Its surrounds sit
+                // near 110 degrees: split them between our side (90) and back (150) speakers.
+                std::array<f32, 11> wide{};
+                wide[0] = shape[0];
+                wide[1] = shape[1];
+                wide[2] = shape[2];
+                wide[3] = shape[3] * 0.7f;
+                wide[5] = shape[3] * 0.3f;
+                wide[4] = shape[4] * 0.7f;
+                wide[6] = shape[4] * 0.3f;
+                // Combine in power so the total stays 1 at every spread.
+                for (std::size_t i = 0; i < gains.size(); ++i) {
+                    const f32 pointed_p = gains[i] * gains[i];
+                    gains[i] = std::sqrt(pointed_p + spread * spread * wide[i] / shape_total);
+                }
+            } else {
+                // No game pan available: even, constant-power spread over the ear-level ring.
+                const f32 each = spread / std::sqrt(static_cast<f32>(ear.size()));
+                for (const auto& [a, s] : ear) {
+                    gains[s] += each;
+                }
             }
         }
         return gains;
@@ -1139,6 +1173,7 @@ private:
     f32 decorrelation{0.45f};
     f32 rear_width{0.0f};
     f32 near_radius{0.75f};
+    f32 vanilla_spread{1.0f};
     u64 passes{};
     u32 heartbeat{};
     u64 wait_timeouts{};
