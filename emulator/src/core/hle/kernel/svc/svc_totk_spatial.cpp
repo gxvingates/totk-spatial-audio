@@ -139,7 +139,9 @@ std::unordered_map<u32, u64> g_owner;    // node id -> sound object last seen on
 
 // Diagnostics, logged every few seconds.
 struct Stats {
-    u64 points{}, listener2{}, fallback{}, followed{}, misses{}, sounds{}, with_3d{}, with_entries{}, with_point{}, with_voice{}, voices{};
+    u64 points{}, listener2{}, fallback{}, followed{}, follow_far{}, follow_seen{}, misses{}, sounds{},
+        with_3d{}, with_entries{}, with_point{}, with_voice{}, voices{};
+    f64 follow_dist_sum{};
     u64 sound_types[4]{};
     Clock::time_point last{};
 } g_stats;
@@ -151,9 +153,13 @@ void MaybeLogStats() {
     }
     if (g_stats.last != Clock::time_point{}) {
         LOG_INFO(Kernel_SVC,
-                 "TotK spatial 5s: point-hooks={} listener2-hooks={} fallback-positioned={} (via +0x168: {}) sound-hooks={} 3d={} entries={} positioned={} "
+                 "TotK spatial 5s: point-hooks={} listener2-hooks={} fallback-positioned={} (via +0x168: {}, "
+                 "too-far: {}, avg-dist {:.1f}m) sound-hooks={} 3d={} entries={} positioned={} "
                  "voiced={} voices-tagged={} tracked-entries={}",
-                 g_stats.points, g_stats.listener2, g_stats.fallback, g_stats.followed, g_stats.sounds, g_stats.with_3d, g_stats.with_entries,
+                 g_stats.points, g_stats.listener2, g_stats.fallback, g_stats.followed,
+                 g_stats.follow_far,
+                 g_stats.follow_seen ? g_stats.follow_dist_sum / g_stats.follow_seen : 0.0,
+                 g_stats.sounds, g_stats.with_3d, g_stats.with_entries,
                  g_stats.with_point, g_stats.with_voice, g_stats.voices, g_points.size());
     }
     g_stats = Stats{};
@@ -452,10 +458,15 @@ bool FallbackPosition(Core::Memory::Memory& mem, u64 sound, Point& out) {
         }
         if (IsRigid(m)) {
             place(m, out);
-            if (out.distance < 3000.0f) {
+            g_stats.follow_dist_sum += out.distance;
+            ++g_stats.follow_seen;
+            // Farther than this it is an area/zone anchor rather than the sound's own emitter;
+            // let the panner/emitter links below position it instead.
+            if (out.distance < 100.0f) {
                 ++g_stats.followed;
                 return true;
             }
+            ++g_stats.follow_far;
         }
     }
     // 2) Panner -> emitter links.

@@ -39,6 +39,7 @@ using Microsoft::WRL::ComPtr;
 
 constexpr u32 SampleRate = 48000;
 constexpr u32 BedChannels = 6; // Switch layout: FL FR C LFE BL BR
+constexpr f32 MaxObjectDistance = 10.0f; // meters
 
 std::atomic<Spatial::ObjectSource*> g_object_source{nullptr};
 
@@ -404,6 +405,14 @@ private:
                 }
                 Spatial::Position pos = b.position;
                 pos[1] *= height_scale;
+                // Direction is what the renderer needs; the game's own attenuation is already in
+                // the object's volume. Keep the exact direction but cap the distance so far-away
+                // anchors are not attenuated or pushed out of range by the endpoint renderer.
+                const f32 len = std::sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]);
+                if (len > MaxObjectDistance) {
+                    const f32 k = MaxObjectDistance / len;
+                    pos = {pos[0] * k, pos[1] * k, pos[2] * k};
+                }
                 pending.push_back(Pending{b.key, pos, b.volume, b.priority,
                                           {b.samples.begin(), b.samples.begin() + frames}});
             });
