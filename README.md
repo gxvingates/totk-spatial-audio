@@ -61,11 +61,12 @@ top of the launcher.
 - [x] Direction smoothing (no more snapping while walking); latency cap on the object queue
 - [x] Settings: height crossover, decorrelation, rear width, near-field spread, rear EQ, trim
 - [x] F3 mode cycle with spoken announcements in the game's own output
+- [x] Multi-emitter sounds rendered as a smoothed directional distribution in the bed (TotK bins = point directions, confirmed from logs)
 - [x] Diagnostics for jumpy ambience (leaves/grass); behaviour-based hand-back kept as an off-by-default experiment
 
 ### To do: real spatial audio first
 
-- [ ] Leaves/grass ambience: render it from TotK's own angular bins (how vanilla spreads it) instead of its jumping emitter points
+- [ ] Leaves/grass ambience: confirm the smoothed directional distribution (bed + hybrid) fixes the whirl
 - [ ] Overhead sounds on headphones: further polish of the remaining tint
 - [ ] Waterfalls behind you: keep two sources apart without exaggerating directions
 - [ ] Test objects and hybrid modes on the 7.1.4 home theater (AV Receiver over HDMI, rear EQ 0)

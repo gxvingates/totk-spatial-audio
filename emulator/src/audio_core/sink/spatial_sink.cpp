@@ -153,6 +153,12 @@ std::array<f32, 3> SpeakerVector(const StaticSpeaker& s) {
 /// the ears; decorrelated copies keep each source's spectrum but stop interfering.
 class Decorrelator {
 public:
+    Decorrelator(const std::array<u32, 3>& d, f32 gain) : gain{gain} {
+        for (u32 i = 0; i < 3; ++i) {
+            stages[i].buf.assign(std::max<u32>(d[i], 1), 0.0f);
+        }
+        active = gain > 0.0f;
+    }
     explicit Decorrelator(u32 copy, f32 gain) : gain{gain} {
         // Short, mutually prime delays (~0.5-3 ms at 48 kHz): enough to decorrelate copies
         // without the metallic ringing longer all-pass delays add to noise-like sounds.
@@ -666,6 +672,7 @@ private:
         std::vector<f32> samples;
         f32 spread{0.0f};
         bool diffuse{false};
+        bool multipoint{false};
     };
 
     /// Glides each sound's direction toward its latest position (~40 ms time constant) so
@@ -762,7 +769,7 @@ private:
                 }
                 pending.push_back(Pending{b.key, pos, b.volume, b.priority,
                                           {b.samples.begin(), b.samples.begin() + frames},
-                                          spread, b.diffuse || spread > 0.3f});
+                                          spread, b.diffuse || spread > 0.3f, b.multipoint});
             });
         }
 
@@ -781,8 +788,22 @@ private:
         // across the 7.1.4 static channels instead of becoming a dynamic object. The endpoint
         // renders those channels like any speaker bed (smooth headphone virtualisation).
         if (bed_mode || hybrid_mode) {
+            // Multi-emitter sounds are rendered as one smoothed directional distribution (see
+            // RenderDistributions), the way TotK's own angular bins treat them.
+            dist_now.clear();
             for (auto& p : pending) {
                 if (hybrid_mode && !p.diffuse) {
+                    continue;
+                }
+                if (p.multipoint) {
+                    const u64 base = p.key & ~(3ull << 60);
+                    auto& d = dist_now[base];
+                    const auto g = ComputeGains(p.position, p.spread);
+                    const f32 v = std::max(p.volume * object_gain, 0.0f);
+                    for (std::size_t i = 0; i < g.size(); ++i) {
+                        d.power[i] += g[i] * g[i] * v * v;
+                    }
+                    d.samples = &p.samples;
                     continue;
                 }
                 if (const u32 copy = static_cast<u32>(p.key >> 60) & 3; copy != 0) {
@@ -794,6 +815,7 @@ private:
                 }
                 PanToStatics(p, frames);
             }
+            RenderDistributions(frames);
             if (hybrid_mode) {
                 std::erase_if(pending, [](const Pending& p) { return p.diffuse; });
             } else {
@@ -870,8 +892,67 @@ private:
     /// only below the horizon); within each ring the sound pans constant-power between the two
     /// speakers either side of its azimuth.
     void PanToStatics(const Pending& p, u32 frames) {
+        const auto gains = ComputeGains(p.position, p.spread);
+        MixGains(p, gains, frames);
+    }
+
+    /// Smoothed directional distribution of a multi-emitter sound. The emitter points of
+    /// ambience like grass and leaves are re-picked by the game every update; panned one by one
+    /// they whirl around the listener. Summing their speaker power, smoothing it over ~100 ms
+    /// and feeding each speaker its own decorrelated copy renders where the sound is spread
+    /// (front and low for grass, all around under trees, two lobes for two waterfalls) without
+    /// the whirl, and without collapsing to a phantom centre.
+    void RenderDistributions(u32 frames) {
+        static constexpr std::array<std::array<u32, 3>, OverflowSpeakers.size()> delays{{
+            {23, 61, 131}, {29, 71, 109}, {37, 53, 97}, {41, 67, 113}, {43, 79, 103},
+            {47, 83, 127}, {31, 59, 107}, {19, 73, 137}, {17, 89, 101}, {13, 47, 139},
+            {11, 97, 149}}};
+        for (auto& [base, now] : dist_now) {
+            auto [it, fresh] = dist_state.try_emplace(base);
+            auto& st = it->second;
+            if (fresh) {
+                for (std::size_t i = 0; i < OverflowSpeakers.size(); ++i) {
+                    st.decor.emplace_back(delays[i], decorrelation);
+                }
+                st.power = now.power;
+            } else {
+                const bool resume = st.pass + 1 != pass_counter;
+                for (std::size_t i = 0; i < st.power.size(); ++i) {
+                    st.power[i] = resume ? now.power[i]
+                                         : st.power[i] + (now.power[i] - st.power[i]) * 0.1f;
+                }
+                if (resume) {
+                    st.gain = {};
+                }
+            }
+            st.pass = pass_counter;
+            const auto& src = *now.samples;
+            const f32 inv = 1.0f / static_cast<f32>(std::max<u32>(frames, 1));
+            for (std::size_t i = 0; i < st.power.size(); ++i) {
+                const f32 g = std::sqrt(std::max(st.power[i], 0.0f));
+                const f32 g0 = fresh ? g : st.gain[i];
+                st.gain[i] = g;
+                if (g < 1e-5f && g0 < 1e-5f) {
+                    continue;
+                }
+                scratch_mono.assign(src.begin(), src.begin() + frames);
+                st.decor[i].Process(scratch_mono.data(), frames);
+                f32* mix = &overflow_mix[i * frames];
+                const f32 step = (g - g0) * inv;
+                for (u32 n = 0; n < frames; ++n) {
+                    mix[n] += (g0 + step * static_cast<f32>(n + 1)) * scratch_mono[n];
+                }
+            }
+        }
+        if ((pass_counter & 127) == 0) {
+            std::erase_if(dist_state, [&](const auto& kv) { return pass_counter - kv.second.pass > 100; });
+        }
+    }
+
+    /// Layered pairwise gains (unit power) for a direction, with optional near-field spread.
+    std::array<f32, 11> ComputeGains(const Spatial::Position& position, f32 spread) const {
         constexpr f32 pi = std::numbers::pi_v<f32>;
-        const f32 x = p.position[0], y = p.position[1], z = p.position[2];
+        const f32 x = position[0], y = position[1], z = position[2];
         const f32 horiz = std::sqrt(x * x + z * z);
         const f32 az = (horiz > 1e-5f) ? std::atan2(x, -z) * 180.0f / pi : 0.0f; // +right
         const f32 el = std::atan2(y, std::max(horiz, 1e-5f)) * 180.0f / pi;
@@ -906,16 +987,20 @@ private:
             }
         };
         const f32 t = std::clamp(el / height_crossover, 0.0f, 1.0f);
-        const f32 pointed = std::sqrt(std::max(0.0f, 1.0f - p.spread * p.spread));
+        const f32 pointed = std::sqrt(std::max(0.0f, 1.0f - spread * spread));
         pan_ring(ear, pointed * std::cos(t * pi / 2.0f));
         pan_ring(top, pointed * std::sin(t * pi / 2.0f));
-        if (p.spread > 0.0f) {
+        if (spread > 0.0f) {
             // Even, constant-power spread over the ear-level ring.
-            const f32 each = p.spread / std::sqrt(static_cast<f32>(ear.size()));
+            const f32 each = spread / std::sqrt(static_cast<f32>(ear.size()));
             for (const auto& [a, s] : ear) {
                 gains[s] += each;
             }
         }
+        return gains;
+    }
+
+    void MixGains(const Pending& p, const std::array<f32, 11>& gains, u32 frames) {
 
         const f32 vol = std::max(p.volume * object_gain, 0.0f);
         auto [lg, fresh] = last_gains.try_emplace(p.key);
@@ -1009,6 +1094,19 @@ private:
         u64 pass{};
     };
     std::unordered_map<u64, LastGains> last_gains;
+    struct DistNow {
+        std::array<f32, 11> power{};
+        const std::vector<f32>* samples{};
+    };
+    struct DistState {
+        std::array<f32, 11> power{};
+        std::array<f32, 11> gain{};
+        std::vector<Decorrelator> decor;
+        u64 pass{};
+    };
+    std::unordered_map<u64, DistNow> dist_now;
+    std::unordered_map<u64, DistState> dist_state;
+    std::vector<f32> scratch_mono;
     std::unordered_map<u64, SmoothState> smoothed;
     u64 pass_counter{};
     std::unordered_map<u64, RearCompensation> rear_eq;

@@ -30,6 +30,8 @@ struct ObjectBlock {
     /// Wide or multi-point sound (waterfall, ambience bed): hybrid rendering keeps these in the
     /// speaker bed and sends only point sources as dynamic objects.
     bool diffuse{false};
+    /// One of several emitter points of the same sound (key bits 60-61 = point slot).
+    bool multipoint{false};
 };
 
 /// Supplies positional audio to the spatial sink. Called on the sink's render

@@ -246,6 +246,7 @@ void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
                 .priority = placement.priority,
                 .samples = scratch[key],
                 .diffuse = true,
+                .multipoint = true,
             });
         }
     }
