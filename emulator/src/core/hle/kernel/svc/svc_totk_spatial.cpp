@@ -212,6 +212,36 @@ f32 ReadF32(Core::Memory::Memory& mem, u64 addr) {
     return AsF32(mem.Read32(addr));
 }
 
+/// World offset -> listener space (+x right, +y up, -z forward, Windows Spatial Audio axes).
+/// By default the listener is the camera, full orientation included (as in Atmos games).
+/// EDEN_SPATIAL_LEVEL_LISTENER=1 keeps it level instead: the camera's heading without its pitch
+/// or roll, so tilting the camera does not swing sounds up or down.
+/// `m` is the camera's row-major 3x4 world matrix; its columns are the camera axes.
+AudioCore::Spatial::Position ToListener(const std::array<f32, 12>& m, const std::array<f32, 3>& d) {
+    static const bool level = [] {
+        const char* v = std::getenv("EDEN_SPATIAL_LEVEL_LISTENER");
+        return v && v[0] == '1';
+    }();
+    if (!level) {
+        return {m[0] * d[0] + m[4] * d[1] + m[8] * d[2], m[1] * d[0] + m[5] * d[1] + m[9] * d[2],
+                m[2] * d[0] + m[6] * d[1] + m[10] * d[2]};
+    }
+    // Camera forward is -Z (third column, negated); flatten it onto the horizontal plane.
+    f32 fx = -m[2], fz = -m[10];
+    f32 fl = std::sqrt(fx * fx + fz * fz);
+    if (fl < 1e-4f) {
+        // Looking straight up/down: fall back to the camera's up vector projected flat.
+        fx = m[1];
+        fz = m[9];
+        fl = std::max(std::sqrt(fx * fx + fz * fz), 1e-4f);
+    }
+    fx /= fl;
+    fz /= fl;
+    // right = forward x up(0,1,0) = (-fz, 0, fx)
+    const f32 rx = -fz, rz = fx;
+    return {d[0] * rx + d[2] * rz, d[1], -(d[0] * fx + d[2] * fz)};
+}
+
 void HookPoint(Core::System& system, const Layout& L, ThreadContext& ctx) {
     auto& mem = system.ApplicationMemory();
     const u64 fp = ctx.fp;
@@ -238,11 +268,7 @@ void HookPoint(Core::System& system, const Layout& L, ThreadContext& ctx) {
     }
     const std::array<f32, 3> d{e[0] - l[0], e[1] - l[1], e[2] - l[2]};
     // Listener matrix is row-major 3x4 (rotation | translation); local = R^T * d.
-    AudioCore::Spatial::Position local{
-        m[0] * d[0] + m[4] * d[1] + m[8] * d[2],
-        m[1] * d[0] + m[5] * d[1] + m[9] * d[2],
-        m[2] * d[0] + m[6] * d[1] + m[10] * d[2],
-    };
+    AudioCore::Spatial::Position local = ToListener(m, d);
     const f32 dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
     if (!std::isfinite(dist) || dist > 5000.0f) {
         return;
@@ -356,11 +382,7 @@ void HookListener2(Core::System& system, const Listener2Site& S, ThreadContext& 
     const auto& m = g_camera.m;
     const std::array<f32, 3> d{e[0] - g_camera.pos[0], e[1] - g_camera.pos[1],
                                e[2] - g_camera.pos[2]};
-    const AudioCore::Spatial::Position local{
-        m[0] * d[0] + m[4] * d[1] + m[8] * d[2],
-        m[1] * d[0] + m[5] * d[1] + m[9] * d[2],
-        m[2] * d[0] + m[6] * d[1] + m[10] * d[2],
-    };
+    const AudioCore::Spatial::Position local = ToListener(m, d);
     const f32 dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
     if (!std::isfinite(dist) || dist > 5000.0f) {
         return;
@@ -497,8 +519,7 @@ bool FallbackPosition(Core::Memory::Memory& mem, u64 sound, Point& out) {
         const std::array<f32, 3> d{m[3] - g_camera.pos[0], m[7] - g_camera.pos[1],
                                    m[11] - g_camera.pos[2]};
         p.distance = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-        p.local = {c[0] * d[0] + c[4] * d[1] + c[8] * d[2], c[1] * d[0] + c[5] * d[1] + c[9] * d[2],
-                   c[2] * d[0] + c[6] * d[1] + c[10] * d[2]};
+        p.local = ToListener(c, d);
         p.time = Clock::now();
     };
     // 1) The transform the sound follows: sound+0x168 -> 3x4 world matrix. Found on every
@@ -554,9 +575,7 @@ bool FallbackPosition(Core::Memory::Memory& mem, u64 sound, Point& out) {
             if (dist > 3000.0f || (have && dist >= out.distance)) {
                 continue;
             }
-            out.local = {c[0] * d[0] + c[4] * d[1] + c[8] * d[2],
-                         c[1] * d[0] + c[5] * d[1] + c[9] * d[2],
-                         c[2] * d[0] + c[6] * d[1] + c[10] * d[2]};
+            out.local = ToListener(c, d);
             out.distance = dist;
             out.time = Clock::now();
             have = true;

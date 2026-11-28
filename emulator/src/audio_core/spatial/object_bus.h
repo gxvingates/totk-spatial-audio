@@ -101,7 +101,11 @@ private:
         u32 frames{};
     };
 
-    static constexpr std::size_t MaxQueuedPackets = 64;
+    /// Latency cap: never hold more than ~40 ms of renderer frames (8 x 5 ms) for the sink, so
+    /// positioned sounds cannot drift behind the channel bed. Oldest audio is dropped first.
+    static constexpr std::size_t MaxQueuedPackets = 8;
+    std::size_t max_depth{};
+    u64 dropped_packets{};
 
     mutable std::shared_mutex placement_mutex;
     std::unordered_map<u32, Placement> placements;

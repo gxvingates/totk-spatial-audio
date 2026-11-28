@@ -108,17 +108,21 @@ void ObjectBus::EndFrame(u32 session_id, u32 sample_count) {
         last_diag = now;
         LOG_INFO(Audio_Sink,
                  "Spatial bus 5s: placed voice-commands mono={} multichannel={}; object sends: "
-                 "dry replaced={} effect kept={}",
+                 "dry replaced={} effect kept={}; queue max-depth={} dropped={}",
                  placed_mono.exchange(0), placed_multi.exchange(0), sends_dry.exchange(0),
-                 sends_wet.exchange(0));
+                 sends_wet.exchange(0), max_depth, dropped_packets);
+        max_depth = 0;
+        dropped_packets = 0;
     }
     {
         std::scoped_lock lk{queue_mutex};
-        if (queue.size() >= MaxQueuedPackets) {
+        while (queue.size() >= MaxQueuedPackets) {
             queue.pop_front();
             head_offset = 0;
+            ++dropped_packets;
         }
         queue.push_back(std::move(building));
+        max_depth = std::max(max_depth, queue.size());
     }
     building = {};
 }

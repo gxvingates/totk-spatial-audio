@@ -557,7 +557,28 @@ private:
         std::vector<f32> samples;
     };
 
+    /// Glides each sound's direction toward its latest position (~40 ms time constant) so
+    /// position updates that arrive in steps never snap. New sounds start at their position.
+    Spatial::Position Smooth(u64 key, const Spatial::Position& target) {
+        auto [it, fresh] = smoothed.try_emplace(key, SmoothState{target, pass_counter});
+        auto& st = it->second;
+        st.last_pass = pass_counter;
+        if (fresh) {
+            return target;
+        }
+        constexpr f32 alpha = 0.22f; // per 10 ms pass
+        for (int i = 0; i < 3; ++i) {
+            st.pos[i] += (target[i] - st.pos[i]) * alpha;
+        }
+        return st.pos;
+    }
+
     void RenderObjects(u32 frames, u32 dynamic_available) {
+        ++pass_counter;
+        // Forget smoothing state for sounds not seen for ~1 s.
+        if ((pass_counter & 127) == 0) {
+            std::erase_if(smoothed, [&](const auto& kv) { return pass_counter - kv.second.last_pass > 100; });
+        }
         Spatial::ObjectSource* source = test_source ? test_source.get() : g_object_source.load();
         if (!source) {
             source = &Spatial::ObjectBus::Get();
@@ -568,7 +589,7 @@ private:
                 if (b.samples.size() < frames) {
                     return;
                 }
-                Spatial::Position pos = b.position;
+                Spatial::Position pos = Smooth(b.key, b.position);
                 pos[1] *= height_scale;
                 // Direction is what the renderer needs; TotK's own distance attenuation is
                 // already in the object's volume. Place every object at a fixed distance with its
@@ -669,27 +690,54 @@ private:
 
     /// Fallback when the endpoint has no free dynamic object: pan by real direction (including
     /// elevation) across the 7.1.4 statics with a power-normalised cosine panner.
+    /// Pans a positioned sound across the 7.1.4 statics with layered pairwise panning (the law
+    /// channel-based Atmos renderers use): elevation splits energy between the ear-level ring
+    /// and the overhead ring (constant power, fully overhead at 45 degrees and above, ear-level
+    /// only below the horizon); within each ring the sound pans constant-power between the two
+    /// speakers either side of its azimuth.
     void PanToStatics(const Pending& p, u32 frames) {
-        const f32 len = std::sqrt(p.position[0] * p.position[0] + p.position[1] * p.position[1] +
-                                  p.position[2] * p.position[2]);
-        const std::array<f32, 3> dir =
-            len > 1e-4f ? std::array<f32, 3>{p.position[0] / len, p.position[1] / len,
-                                             p.position[2] / len}
-                        : std::array<f32, 3>{0.0f, 0.0f, -1.0f};
+        constexpr f32 pi = std::numbers::pi_v<f32>;
+        const f32 x = p.position[0], y = p.position[1], z = p.position[2];
+        const f32 horiz = std::sqrt(x * x + z * z);
+        const f32 az = (horiz > 1e-5f) ? std::atan2(x, -z) * 180.0f / pi : 0.0f; // +right
+        const f32 el = std::atan2(y, std::max(horiz, 1e-5f)) * 180.0f / pi;
+
+        // OverflowSpeakers indices: 0 FL(-30) 1 FR(30) 2 FC(0) 3 SL(-90) 4 SR(90) 5 BL(-150)
+        // 6 BR(150) 7 TFL(-45) 8 TFR(45) 9 TBL(-135) 10 TBR(135). Rings sorted by azimuth.
+        static constexpr std::array<std::pair<f32, int>, 7> ear{{
+            {-150, 5}, {-90, 3}, {-30, 0}, {0, 2}, {30, 1}, {90, 4}, {150, 6}}};
+        static constexpr std::array<std::pair<f32, int>, 4> top{{
+            {-135, 9}, {-45, 7}, {45, 8}, {135, 10}}};
+
         std::array<f32, OverflowSpeakers.size()> gains{};
-        f32 power = 0.0f;
+        const auto pan_ring = [&](const auto& ring, f32 layer_gain) {
+            if (layer_gain <= 0.0f) {
+                return;
+            }
+            const std::size_t n = ring.size();
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto& [a0, s0] = ring[i];
+                const auto& [a1raw, s1] = ring[(i + 1) % n];
+                const f32 a1 = (i + 1 == n) ? a1raw + 360.0f : a1raw;
+                f32 a = az;
+                if (a < a0) {
+                    a += 360.0f;
+                }
+                if (a >= a0 && a <= a1) {
+                    const f32 f = (a - a0) / (a1 - a0);
+                    gains[s0] += layer_gain * std::cos(f * pi / 2.0f);
+                    gains[s1] += layer_gain * std::sin(f * pi / 2.0f);
+                    return;
+                }
+            }
+        };
+        const f32 t = std::clamp(el / 45.0f, 0.0f, 1.0f);
+        pan_ring(ear, std::cos(t * pi / 2.0f));
+        pan_ring(top, std::sin(t * pi / 2.0f));
+
+        const f32 vol = std::max(p.volume * object_gain, 0.0f);
         for (std::size_t i = 0; i < gains.size(); ++i) {
-            const auto& v = speaker_vectors[i];
-            const f32 d = std::max(0.0f, dir[0] * v[0] + dir[1] * v[1] + dir[2] * v[2]);
-            gains[i] = d * d * d;
-            power += gains[i] * gains[i];
-        }
-        if (power <= 0.0f) {
-            return;
-        }
-        const f32 norm = std::max(p.volume * object_gain, 0.0f) / std::sqrt(power);
-        for (std::size_t i = 0; i < gains.size(); ++i) {
-            const f32 g = gains[i] * norm;
+            const f32 g = gains[i] * vol;
             if (g < 1e-4f) {
                 continue;
             }
@@ -757,6 +805,12 @@ private:
     std::array<std::array<f32, 3>, OverflowSpeakers.size()> speaker_vectors{};
     std::unordered_map<u64, ActiveObject> objects;
     std::unordered_map<u64, Decorrelator> decorrelators;
+    struct SmoothState {
+        Spatial::Position pos;
+        u64 last_pass;
+    };
+    std::unordered_map<u64, SmoothState> smoothed;
+    u64 pass_counter{};
     std::unordered_map<u64, RearCompensation> rear_eq;
     std::vector<Pending> pending;
     std::vector<s16> bed;

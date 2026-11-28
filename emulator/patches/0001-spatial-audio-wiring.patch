@@ -1,4 +1,4 @@
-﻿diff --git a/src/audio_core/CMakeLists.txt b/src/audio_core/CMakeLists.txt
+diff --git a/src/audio_core/CMakeLists.txt b/src/audio_core/CMakeLists.txt
 index 4d37217..4e1c454 100644
 --- a/src/audio_core/CMakeLists.txt
 +++ b/src/audio_core/CMakeLists.txt
@@ -385,6 +385,1473 @@ index 184d4e5..0c29131 100644
  #endif
      SinkDetails{
          Settings::AudioEngine::Null,
+diff --git a/src/audio_core/sink/spatial_sink.cpp b/src/audio_core/sink/spatial_sink.cpp
+new file mode 100644
+index 0000000..670b51f
+--- /dev/null
++++ b/src/audio_core/sink/spatial_sink.cpp
+@@ -0,0 +1,940 @@
++// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#include "audio_core/sink/spatial_sink.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <cstdlib>
++#include <numbers>
++#include <thread>
++#include <string_view>
++#include <unordered_map>
++
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <avrt.h>
++#include <mmdeviceapi.h>
++#include <spatialaudioclient.h>
++// Defines PKEY_Device_FriendlyName in this translation unit.
++#include <initguid.h>
++#include <propkeydef.h>
++#include <functiondiscoverykeys_devpkey.h>
++#include <wrl/client.h>
++
++#include "audio_core/sink/sink_stream.h"
++#include "audio_core/spatial/object_bus.h"
++#include "audio_core/spatial/object_source.h"
++#include "audio_core/spatial/test_source.h"
++#include "common/logging.h"
++
++namespace AudioCore::Sink {
++namespace {
++
++using Microsoft::WRL::ComPtr;
++
++constexpr u32 SampleRate = 48000;
++constexpr u32 BedChannels = 6; // Switch layout: FL FR C LFE BL BR
++constexpr f32 DefaultObjectDistance = 1.0f; // meters
++
++std::atomic<Spatial::ObjectSource*> g_object_source{nullptr};
++
++std::string Narrow(const wchar_t* w) {
++    if (!w) {
++        return {};
++    }
++    const int len = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
++    std::string s(len > 0 ? len - 1 : 0, '\0');
++    if (len > 1) {
++        WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), len, nullptr, nullptr);
++    }
++    return s;
++}
++
++std::string FriendlyName(IMMDevice* device) {
++    ComPtr<IPropertyStore> props;
++    if (FAILED(device->OpenPropertyStore(STGM_READ, &props))) {
++        return {};
++    }
++    PROPVARIANT pv;
++    PropVariantInit(&pv);
++    std::string name;
++    if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &pv)) && pv.vt == VT_LPWSTR) {
++        name = Narrow(pv.pwszVal);
++    }
++    PropVariantClear(&pv);
++    return name;
++}
++
++bool SupportsObjects(IMMDevice* device) {
++    ComPtr<ISpatialAudioClient> client;
++    if (FAILED(device->Activate(__uuidof(ISpatialAudioClient), CLSCTX_INPROC_SERVER, nullptr,
++                                reinterpret_cast<void**>(client.GetAddressOf())))) {
++        return false;
++    }
++    return client->IsSpatialAudioStreamAvailable(__uuidof(ISpatialAudioObjectRenderStream),
++                                                 nullptr) == S_OK;
++}
++
++ComPtr<IMMDevice> FindDevice(std::string_view wanted) {
++    ComPtr<IMMDeviceEnumerator> enumerator;
++    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
++                                IID_PPV_ARGS(&enumerator)))) {
++        return nullptr;
++    }
++    ComPtr<IMMDevice> device;
++    if (!wanted.empty() && wanted != auto_device_name) {
++        ComPtr<IMMDeviceCollection> devices;
++        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices))) {
++            UINT count = 0;
++            devices->GetCount(&count);
++            for (UINT i = 0; i < count; ++i) {
++                ComPtr<IMMDevice> d;
++                if (SUCCEEDED(devices->Item(i, &d)) && FriendlyName(d.Get()) == wanted) {
++                    return d;
++                }
++            }
++        }
++        LOG_WARNING(Audio_Sink, "Spatial: device '{}' not found, using default", wanted);
++    }
++    enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
++    return device;
++}
++
++/// Speaker directions for the 7.1.4 static layout, used only to pan dynamic objects that the
++/// endpoint has no free object slots for. Azimuth degrees (positive = right), elevation degrees.
++struct StaticSpeaker {
++    AudioObjectType type;
++    f32 azimuth;
++    f32 elevation;
++};
++constexpr std::array<StaticSpeaker, 11> OverflowSpeakers{{
++    {AudioObjectType_FrontLeft, -30.0f, 0.0f},
++    {AudioObjectType_FrontRight, 30.0f, 0.0f},
++    {AudioObjectType_FrontCenter, 0.0f, 0.0f},
++    {AudioObjectType_SideLeft, -90.0f, 0.0f},
++    {AudioObjectType_SideRight, 90.0f, 0.0f},
++    {AudioObjectType_BackLeft, -150.0f, 0.0f},
++    {AudioObjectType_BackRight, 150.0f, 0.0f},
++    {AudioObjectType_TopFrontLeft, -45.0f, 45.0f},
++    {AudioObjectType_TopFrontRight, 45.0f, 45.0f},
++    {AudioObjectType_TopBackLeft, -135.0f, 45.0f},
++    {AudioObjectType_TopBackRight, 135.0f, 45.0f},
++}};
++
++/// Switch bed channel -> static object. The Switch's 5.1 surrounds are ITU 5.1 surrounds, which
++/// sit on the side pair in a 7.1.4 layout. Mapping 1:1 with no spreading.
++constexpr std::array<AudioObjectType, BedChannels> BedMap{
++    AudioObjectType_FrontLeft,   AudioObjectType_FrontRight, AudioObjectType_FrontCenter,
++    AudioObjectType_LowFrequency, AudioObjectType_SideLeft,  AudioObjectType_SideRight,
++};
++
++constexpr AudioObjectType StaticMask = static_cast<AudioObjectType>(
++    AudioObjectType_FrontLeft | AudioObjectType_FrontRight | AudioObjectType_FrontCenter |
++    AudioObjectType_LowFrequency | AudioObjectType_SideLeft | AudioObjectType_SideRight |
++    AudioObjectType_BackLeft | AudioObjectType_BackRight | AudioObjectType_TopFrontLeft |
++    AudioObjectType_TopFrontRight | AudioObjectType_TopBackLeft | AudioObjectType_TopBackRight);
++
++std::array<f32, 3> SpeakerVector(const StaticSpeaker& s) {
++    constexpr f32 deg = std::numbers::pi_v<f32> / 180.0f;
++    const f32 az = s.azimuth * deg;
++    const f32 el = s.elevation * deg;
++    return {std::sin(az) * std::cos(el), std::sin(el), -std::cos(az) * std::cos(el)};
++}
++
++/// Decorrelator for extra copies of a multi-point sound: a cascade of three Schroeder all-pass
++/// filters with copy-specific delays. Identical audio from several directions comb-filters at
++/// the ears; decorrelated copies keep each source's spectrum but stop interfering.
++class Decorrelator {
++public:
++    explicit Decorrelator(u32 copy) {
++        // Short, mutually prime delays (~0.5-3 ms at 48 kHz): enough to decorrelate copies
++        // without the metallic ringing longer all-pass delays add to noise-like sounds.
++        static constexpr std::array<std::array<u32, 3>, 4> delays{{
++            {0, 0, 0}, {23, 61, 131}, {29, 71, 109}, {37, 53, 97}}};
++        for (u32 i = 0; i < 3; ++i) {
++            stages[i].buf.assign(std::max<u32>(delays[copy & 3][i], 1), 0.0f);
++        }
++        active = (copy & 3) != 0;
++    }
++
++    void Process(f32* data, u32 frames) {
++        if (!active) {
++            return;
++        }
++        for (auto& st : stages) {
++            const std::size_t d = st.buf.size();
++            for (u32 n = 0; n < frames; ++n) {
++                const f32 delayed = st.buf[st.pos];
++                const f32 in = data[n];
++                const f32 out = -Gain * in + delayed;
++                st.buf[st.pos] = in + Gain * out;
++                st.pos = st.pos + 1 == d ? 0 : st.pos + 1;
++                data[n] = out;
++            }
++        }
++    }
++
++private:
++    static constexpr f32 Gain = 0.45f;
++    struct Stage {
++        std::vector<f32> buf;
++        std::size_t pos{};
++    };
++    std::array<Stage, 3> stages;
++    bool active{false};
++};
++
++/// Rear timbral compensation for binaural (headphone) rendering. Generic HRTFs dull sources
++/// behind the listener (high roll-off, upper-mid dip); this counter-EQ rises with how far behind
++/// the object is: a high shelf at 5 kHz plus a presence peak at 2.8 kHz. Direction is unchanged.
++class RearCompensation {
++public:
++    void Process(f32* data, u32 frames, f32 rear, f32 max_db) {
++        const f32 amount = std::clamp(rear, 0.0f, 1.0f) * max_db;
++        // Smooth the amount so objects swinging behind don't click.
++        smoothed += (amount - smoothed) * 0.25f;
++        if (smoothed < 0.05f) {
++            return;
++        }
++        if (std::abs(smoothed - last_db) > 0.05f) {
++            last_db = smoothed;
++            shelf.SetHighShelf(5000.0f, last_db);
++            peak.SetPeak(2800.0f, 1.0f, last_db * 0.6f);
++        }
++        for (u32 n = 0; n < frames; ++n) {
++            data[n] = peak.Tick(shelf.Tick(data[n]));
++        }
++    }
++
++private:
++    struct Biquad {
++        f32 b0{1}, b1{}, b2{}, a1{}, a2{}, z1{}, z2{};
++        f32 Tick(f32 x) {
++            const f32 y = b0 * x + z1;
++            z1 = b1 * x - a1 * y + z2;
++            z2 = b2 * x - a2 * y;
++            return y;
++        }
++        void Set(f32 nb0, f32 nb1, f32 nb2, f32 na0, f32 na1, f32 na2) {
++            b0 = nb0 / na0; b1 = nb1 / na0; b2 = nb2 / na0; a1 = na1 / na0; a2 = na2 / na0;
++        }
++        // RBJ audio-EQ cookbook.
++        void SetHighShelf(f32 f0, f32 db) {
++            const f32 A = std::pow(10.0f, db / 40.0f);
++            const f32 w = 2.0f * std::numbers::pi_v<f32> * f0 / 48000.0f;
++            const f32 c = std::cos(w), sn = std::sin(w);
++            const f32 alpha = sn / 2.0f * std::sqrt(2.0f); // S = 1
++            const f32 sq = 2.0f * std::sqrt(A) * alpha;
++            Set(A * ((A + 1) + (A - 1) * c + sq), -2 * A * ((A - 1) + (A + 1) * c),
++                A * ((A + 1) + (A - 1) * c - sq), (A + 1) - (A - 1) * c + sq,
++                2 * ((A - 1) - (A + 1) * c), (A + 1) - (A - 1) * c - sq);
++        }
++        void SetPeak(f32 f0, f32 q, f32 db) {
++            const f32 A = std::pow(10.0f, db / 40.0f);
++            const f32 w = 2.0f * std::numbers::pi_v<f32> * f0 / 48000.0f;
++            const f32 alpha = std::sin(w) / (2.0f * q);
++            const f32 c = std::cos(w);
++            Set(1 + alpha * A, -2 * c, 1 - alpha * A, 1 + alpha / A, -2 * c, 1 - alpha / A);
++        }
++    };
++    Biquad shelf, peak;
++    f32 smoothed{0.0f};
++    f32 last_db{-100.0f};
++};
++
++class SpatialSinkStream final : public SinkStream {
++public:
++    SpatialSinkStream(Host& host, StreamType type_, u32 system_channels_, ComPtr<IMMDevice> device_,
++                      bool owns_objects_, std::string name_)
++        : SinkStream{host, type_}, device{std::move(device_)}, owns_objects{owns_objects_} {
++        name = std::move(name_);
++        system_channels = system_channels_;
++        device_channels = BedChannels;
++        for (std::size_t i = 0; i < OverflowSpeakers.size(); ++i) {
++            speaker_vectors[i] = SpeakerVector(OverflowSpeakers[i]);
++        }
++        // Demo switches for verifying object audio by ear:
++        //   EDEN_SPATIAL_SOLO=1    mute the channel bed; only positioned objects are heard
++        //   EDEN_SPATIAL_HEIGHT=n  multiply each object's up/down offset by n
++        solo_objects = std::getenv("EDEN_SPATIAL_SOLO") != nullptr;
++        if (const char* h = std::getenv("EDEN_SPATIAL_HEIGHT")) {
++            height_scale = std::clamp(static_cast<f32>(std::atof(h)), 0.0f, 20.0f);
++        }
++        //   EDEN_SPATIAL_RENDER=bed|objects  bed: pan true positions into the 7.1.4 channel bed
++        //                                    (best on headphones); objects: dynamic objects
++        if (const char* m = std::getenv("EDEN_SPATIAL_RENDER")) {
++            bed_mode = std::string_view{m} == "bed";
++        }
++        if (owns_objects) {
++            LOG_INFO(Audio_Sink, "Spatial: render mode {}",
++                     bed_mode ? "bed (true positions panned into 7.1.4)" : "dynamic objects");
++        }
++        //   EDEN_SPATIAL_OBJECT_DISTANCE=m  fixed object distance in meters (direction exact)
++        if (const char* d = std::getenv("EDEN_SPATIAL_OBJECT_DISTANCE")) {
++            object_distance = std::clamp(static_cast<f32>(std::atof(d)), 0.5f, 20.0f);
++            if (owns_objects) {
++                LOG_INFO(Audio_Sink, "Spatial: object distance {:.1f} m", object_distance);
++            }
++        }
++        //   EDEN_SPATIAL_REAR_EQ=n   rear timbral compensation for headphones, max boost in dB
++        //                            (0 disables; use 0 on real speakers)
++        if (const char* r = std::getenv("EDEN_SPATIAL_REAR_EQ")) {
++            rear_eq_db = std::clamp(static_cast<f32>(std::atof(r)), 0.0f, 12.0f);
++            if (owns_objects) {
++                LOG_INFO(Audio_Sink, "Spatial: rear compensation up to +{:.1f} dB", rear_eq_db);
++            }
++        }
++        //   EDEN_SPATIAL_OBJECT_DB=n  trim applied to every object's volume, in dB
++        if (const char* g = std::getenv("EDEN_SPATIAL_OBJECT_DB")) {
++            const f32 db = std::clamp(static_cast<f32>(std::atof(g)), -24.0f, 12.0f);
++            object_gain = std::pow(10.0f, db / 20.0f);
++            if (owns_objects) {
++                LOG_INFO(Audio_Sink, "Spatial: object gain trim {:+.1f} dB", db);
++            }
++        }
++        if (owns_objects && (solo_objects || height_scale != 1.0f)) {
++            LOG_INFO(Audio_Sink, "Spatial: demo mode, solo objects={} height x{}", solo_objects,
++                     height_scale);
++        }
++        if (owns_objects && std::getenv("EDEN_SPATIAL_TEST") != nullptr) {
++            test_source = std::make_unique<Spatial::TestObjectSource>();
++            LOG_INFO(Audio_Sink, "Spatial: EDEN_SPATIAL_TEST set, playing test objects");
++        }
++        worker = std::jthread([this](std::stop_token st) { RenderThread(st); });
++    }
++
++    ~SpatialSinkStream() override {
++        Finalize();
++    }
++
++    void Finalize() override {
++        if (worker.joinable()) {
++            worker.request_stop();
++            if (event) {
++                SetEvent(event);
++            }
++            worker.join();
++        }
++        if (event) {
++            CloseHandle(event);
++            event = nullptr;
++        }
++    }
++
++    void Start(bool resume) override {
++        if (!paused) {
++            return;
++        }
++        LOG_INFO(Audio_Sink, "Spatial: stream '{}' start (resume={})", name, resume);
++        paused = false;
++    }
++
++    void Stop() override {
++        if (paused) {
++            return;
++        }
++        LOG_INFO(Audio_Sink, "Spatial: stream '{}' stop", name);
++        SignalPause();
++    }
++
++private:
++    bool Activate() {
++        statics = {};
++        overflow_statics = {};
++        objects.clear();
++        stream.Reset();
++        client.Reset();
++
++        if (FAILED(device->Activate(__uuidof(ISpatialAudioClient), CLSCTX_INPROC_SERVER, nullptr,
++                                    reinterpret_cast<void**>(client.GetAddressOf())))) {
++            LOG_ERROR(Audio_Sink, "Spatial: ISpatialAudioClient unavailable on this endpoint");
++            return false;
++        }
++        if (client->IsSpatialAudioStreamAvailable(__uuidof(ISpatialAudioObjectRenderStream),
++                                                  nullptr) != S_OK) {
++            LOG_ERROR(Audio_Sink, "Spatial: no spatial format enabled on '{}'. Enable Dolby "
++                                  "Atmos / DTS:X / Windows Sonic for this device.",
++                      FriendlyName(device.Get()));
++            return false;
++        }
++
++        format = {};
++        format.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
++        format.nChannels = 1;
++        format.nSamplesPerSec = SampleRate;
++        format.wBitsPerSample = 32;
++        format.nBlockAlign = 4;
++        format.nAvgBytesPerSec = SampleRate * 4;
++        if (FAILED(client->IsAudioObjectFormatSupported(&format))) {
++            LOG_ERROR(Audio_Sink, "Spatial: endpoint does not accept 48 kHz float objects");
++            return false;
++        }
++
++        UINT32 max_dynamic = 0;
++        client->GetMaxDynamicObjectCount(&max_dynamic);
++        AudioObjectType native_mask{};
++        client->GetNativeStaticObjectTypeMask(&native_mask);
++
++        SpatialAudioObjectRenderStreamActivationParams params{};
++        params.ObjectFormat = &format;
++        params.StaticObjectTypeMask = StaticMask;
++        params.MinDynamicObjectCount = 0;
++        params.MaxDynamicObjectCount = owns_objects ? max_dynamic : 0;
++        params.Category = AudioCategory_GameEffects;
++        params.EventHandle = event;
++        params.NotifyObject = nullptr;
++
++        PROPVARIANT pv;
++        PropVariantInit(&pv);
++        pv.vt = VT_BLOB;
++        pv.blob.cbSize = sizeof(params);
++        pv.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
++        const HRESULT hr = client->ActivateSpatialAudioStream(
++            &pv, __uuidof(ISpatialAudioObjectRenderStream),
++            reinterpret_cast<void**>(stream.GetAddressOf()));
++        if (FAILED(hr)) {
++            LOG_ERROR(Audio_Sink, "Spatial: ActivateSpatialAudioStream failed 0x{:08X}",
++                      static_cast<u32>(hr));
++            return false;
++        }
++
++        for (std::size_t c = 0; c < BedChannels; ++c) {
++            stream->ActivateSpatialAudioObject(BedMap[c], &statics[c]);
++        }
++        if (owns_objects) {
++            for (std::size_t i = 0; i < OverflowSpeakers.size(); ++i) {
++                // Bed and overflow share front/side objects; only the rest are new.
++                const auto it = std::find(BedMap.begin(), BedMap.end(), OverflowSpeakers[i].type);
++                if (it == BedMap.end()) {
++                    stream->ActivateSpatialAudioObject(OverflowSpeakers[i].type,
++                                                       &overflow_statics[i]);
++                }
++            }
++        }
++
++        if (FAILED(stream->Start())) {
++            LOG_ERROR(Audio_Sink, "Spatial: stream Start failed");
++            return false;
++        }
++        LOG_INFO(Audio_Sink,
++                 "Spatial: '{}' active, stream '{}', max dynamic objects {}, native static mask "
++                 "0x{:X}",
++                 FriendlyName(device.Get()), name, params.MaxDynamicObjectCount,
++                 static_cast<u32>(native_mask));
++        return true;
++    }
++
++    void RenderThread(std::stop_token st) {
++        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
++        DWORD task_index = 0;
++        HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_index);
++        event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
++
++        bool active = false;
++        while (!st.stop_requested()) {
++            if (!active) {
++                active = Activate();
++                if (!active) {
++                    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
++                    continue;
++                }
++            }
++            if (WaitForSingleObject(event, 100) != WAIT_OBJECT_0) {
++                ++wait_timeouts;
++                continue;
++            }
++            if (st.stop_requested()) {
++                break;
++            }
++
++            UINT32 dynamic_available = 0;
++            UINT32 frames = 0;
++            HRESULT hr = stream->BeginUpdatingAudioObjects(&dynamic_available, &frames);
++            if (FAILED(hr)) {
++                // SPTLAUDCLNT_E_RESOURCES_INVALIDATED etc: endpoint or format changed.
++                LOG_WARNING(Audio_Sink, "Spatial: stream invalidated (0x{:08X}), reopening",
++                            static_cast<u32>(hr));
++                active = false;
++                continue;
++            }
++
++            PollToggleKey();
++            RenderBed(frames);
++            if (owns_objects) {
++                RenderObjects(frames, dynamic_available);
++            }
++            stream->EndUpdatingAudioObjects();
++
++            // Heartbeat roughly every 10 s so stalls can be diagnosed from the log.
++            ++passes;
++            if (++heartbeat >= 1000) {
++                heartbeat = 0;
++                LOG_INFO(Audio_Sink,
++                         "Spatial: '{}' passes={} paused={} queued={} objects={} "
++                         "wait_timeouts={} last_frames={}",
++                         name, passes, paused.load(), GetQueueSize(), objects.size(),
++                         wait_timeouts, frames);
++            }
++        }
++
++        if (stream) {
++            stream->Stop();
++        }
++        objects.clear();
++        statics = {};
++        overflow_statics = {};
++        stream.Reset();
++        client.Reset();
++        if (mmcss) {
++            AvRevertMmThreadCharacteristics(mmcss);
++        }
++        CoUninitialize();
++    }
++
++    /// A/B toggle: F3 while an Eden window is in the foreground switches spatial objects off
++    /// (vanilla mix) and on. Polled here so it works regardless of which widget has focus.
++    void PollToggleKey() {
++        if (!owns_objects) {
++            return;
++        }
++        const bool down = (GetAsyncKeyState(VK_F3) & 0x8000) != 0;
++        if (down && !f3_was_down) {
++            DWORD pid = 0;
++            GetWindowThreadProcessId(GetForegroundWindow(), &pid);
++            if (pid == GetCurrentProcessId()) {
++                Spatial::ObjectBus::Get().ToggleEnabled();
++            }
++        }
++        f3_was_down = down;
++    }
++
++    void RenderBed(u32 frames) {
++        bed_buffers = {};
++        bed.assign(static_cast<std::size_t>(frames) * BedChannels, 0);
++        if (!paused) {
++            ProcessAudioOutAndRender(bed, frames);
++            if (solo_objects) {
++                std::fill(bed.begin(), bed.end(), s16{0});
++            }
++        }
++        // Audible confirmation of the A/B toggle: high beep = spatial on, low beep = off.
++        if (owns_objects) {
++            if (const int cue = Spatial::ObjectBus::Get().TakeToggleCue(); cue != 0) {
++                cue_freq = cue == 1 ? 1320.0f : 440.0f;
++                cue_left = SampleRate / 6; // ~170 ms
++            }
++            for (u32 n = 0; n < frames && cue_left > 0; ++n, --cue_left) {
++                cue_phase += 2.0f * std::numbers::pi_v<f32> * cue_freq / SampleRate;
++                const s16 v = static_cast<s16>(6000.0f * std::sin(cue_phase));
++                bed[n * BedChannels + 0] = static_cast<s16>(std::clamp(bed[n * BedChannels + 0] + v, -32768, 32767));
++                bed[n * BedChannels + 1] = static_cast<s16>(std::clamp(bed[n * BedChannels + 1] + v, -32768, 32767));
++            }
++        }
++        for (std::size_t c = 0; c < BedChannels; ++c) {
++            f32* out = GetObjectBuffer(statics[c].Get(), frames);
++            if (!out) {
++                continue;
++            }
++            for (u32 n = 0; n < frames; ++n) {
++                out[n] = static_cast<f32>(bed[n * BedChannels + c]) * (1.0f / 32768.0f);
++            }
++        }
++        // Overflow-only statics (backs, heights) must still be serviced every pass.
++        overflow_mix.assign(OverflowSpeakers.size() * frames, 0.0f);
++    }
++
++    struct Pending {
++        u64 key;
++        Spatial::Position position;
++        f32 volume;
++        f32 priority;
++        std::vector<f32> samples;
++    };
++
++    /// Glides each sound's direction toward its latest position (~40 ms time constant) so
++    /// position updates that arrive in steps never snap. New sounds start at their position.
++    Spatial::Position Smooth(u64 key, const Spatial::Position& target) {
++        auto [it, fresh] = smoothed.try_emplace(key, SmoothState{target, pass_counter});
++        auto& st = it->second;
++        st.last_pass = pass_counter;
++        if (fresh) {
++            return target;
++        }
++        constexpr f32 alpha = 0.22f; // per 10 ms pass
++        for (int i = 0; i < 3; ++i) {
++            st.pos[i] += (target[i] - st.pos[i]) * alpha;
++        }
++        return st.pos;
++    }
++
++    void RenderObjects(u32 frames, u32 dynamic_available) {
++        ++pass_counter;
++        // Forget smoothing state for sounds not seen for ~1 s.
++        if ((pass_counter & 127) == 0) {
++            std::erase_if(smoothed, [&](const auto& kv) { return pass_counter - kv.second.last_pass > 100; });
++        }
++        Spatial::ObjectSource* source = test_source ? test_source.get() : g_object_source.load();
++        if (!source) {
++            source = &Spatial::ObjectBus::Get();
++        }
++        pending.clear();
++        if (source && !paused) {
++            source->Render(frames, SampleRate, [&](const Spatial::ObjectBlock& b) {
++                if (b.samples.size() < frames) {
++                    return;
++                }
++                Spatial::Position pos = Smooth(b.key, b.position);
++                pos[1] *= height_scale;
++                // Direction is what the renderer needs; TotK's own distance attenuation is
++                // already in the object's volume. Place every object at a fixed distance with its
++                // exact direction so the endpoint renderer does not attenuate it a second time.
++                const f32 len = std::sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]);
++                if (len > 1e-3f) {
++                    const f32 k = object_distance / len;
++                    pos = {pos[0] * k, pos[1] * k, pos[2] * k};
++                } else {
++                    pos = {0.0f, 0.0f, -object_distance};
++                }
++                pending.push_back(Pending{b.key, pos, b.volume, b.priority,
++                                          {b.samples.begin(), b.samples.begin() + frames}});
++            });
++        }
++
++        // Keep already-placed objects stable: they win ties against newcomers.
++        std::stable_sort(pending.begin(), pending.end(), [&](const Pending& a, const Pending& b) {
++            const f32 pa = a.priority + (objects.contains(a.key) ? 0.25f : 0.0f);
++            const f32 pb = b.priority + (objects.contains(b.key) ? 0.25f : 0.0f);
++            return pa > pb;
++        });
++
++        for (auto& [key, obj] : objects) {
++            obj.seen = false;
++        }
++
++        // Bed mode: every positioned sound is panned by its true direction (elevation included)
++        // across the 7.1.4 static channels instead of becoming a dynamic object. The endpoint
++        // renders those channels like any speaker bed (smooth headphone virtualisation).
++        if (bed_mode) {
++            for (const auto& p : pending) {
++                PanToStatics(p, frames);
++            }
++            pending.clear();
++        }
++
++        for (const auto& p : pending) {
++            auto it = objects.find(p.key);
++            if (it == objects.end() && dynamic_available > 0) {
++                ComPtr<ISpatialAudioObject> obj;
++                if (SUCCEEDED(stream->ActivateSpatialAudioObject(AudioObjectType_Dynamic, &obj))) {
++                    --dynamic_available;
++                    it = objects.emplace(p.key, ActiveObject{std::move(obj), false}).first;
++                }
++            }
++            if (it == objects.end()) {
++                PanToStatics(p, frames);
++                continue;
++            }
++            it->second.seen = true;
++            ISpatialAudioObject* obj = it->second.object.Get();
++            obj->SetPosition(p.position[0], p.position[1], p.position[2]);
++            // SetVolume is limited to 0..1; any boost beyond that is applied to the samples.
++            const f32 v = std::max(p.volume * object_gain, 0.0f);
++            obj->SetVolume(std::min(v, 1.0f));
++            if (f32* out = GetObjectBuffer(obj, frames)) {
++                const f32 boost = std::max(v, 1.0f);
++                for (u32 n = 0; n < frames; ++n) {
++                    out[n] = p.samples[n] * boost;
++                }
++                // Copies 1..3 of a multi-point sound carry the point index in key bits 60-61.
++                if (const u32 copy = static_cast<u32>(p.key >> 60) & 3; copy != 0) {
++                    auto dit = decorrelators.find(p.key);
++                    if (dit == decorrelators.end()) {
++                        dit = decorrelators.emplace(p.key, Decorrelator{copy}).first;
++                    }
++                    dit->second.Process(out, frames);
++                }
++                if (rear_eq_db > 0.0f) {
++                    // Positions are listener-relative with -z forward: behind means z > 0.
++                    const f32 len = std::sqrt(p.position[0] * p.position[0] +
++                                              p.position[1] * p.position[1] +
++                                              p.position[2] * p.position[2]);
++                    const f32 rear = len > 1e-3f ? p.position[2] / len : 0.0f;
++                    rear_eq[p.key].Process(out, frames, rear, rear_eq_db);
++                }
++            }
++        }
++
++        // End objects whose sound stopped this pass.
++        for (auto it = objects.begin(); it != objects.end();) {
++            if (!it->second.seen) {
++                if (f32* out = GetObjectBuffer(it->second.object.Get(), frames)) {
++                    std::fill_n(out, frames, 0.0f);
++                }
++                it->second.object->SetEndOfStream(0);
++                decorrelators.erase(it->first);
++                rear_eq.erase(it->first);
++                it = objects.erase(it);
++            } else {
++                ++it;
++            }
++        }
++
++        FlushOverflow(frames);
++    }
++
++    /// Fallback when the endpoint has no free dynamic object: pan by real direction (including
++    /// elevation) across the 7.1.4 statics with a power-normalised cosine panner.
++    /// Pans a positioned sound across the 7.1.4 statics with layered pairwise panning (the law
++    /// channel-based Atmos renderers use): elevation splits energy between the ear-level ring
++    /// and the overhead ring (constant power, fully overhead at 45 degrees and above, ear-level
++    /// only below the horizon); within each ring the sound pans constant-power between the two
++    /// speakers either side of its azimuth.
++    void PanToStatics(const Pending& p, u32 frames) {
++        constexpr f32 pi = std::numbers::pi_v<f32>;
++        const f32 x = p.position[0], y = p.position[1], z = p.position[2];
++        const f32 horiz = std::sqrt(x * x + z * z);
++        const f32 az = (horiz > 1e-5f) ? std::atan2(x, -z) * 180.0f / pi : 0.0f; // +right
++        const f32 el = std::atan2(y, std::max(horiz, 1e-5f)) * 180.0f / pi;
++
++        // OverflowSpeakers indices: 0 FL(-30) 1 FR(30) 2 FC(0) 3 SL(-90) 4 SR(90) 5 BL(-150)
++        // 6 BR(150) 7 TFL(-45) 8 TFR(45) 9 TBL(-135) 10 TBR(135). Rings sorted by azimuth.
++        static constexpr std::array<std::pair<f32, int>, 7> ear{{
++            {-150, 5}, {-90, 3}, {-30, 0}, {0, 2}, {30, 1}, {90, 4}, {150, 6}}};
++        static constexpr std::array<std::pair<f32, int>, 4> top{{
++            {-135, 9}, {-45, 7}, {45, 8}, {135, 10}}};
++
++        std::array<f32, OverflowSpeakers.size()> gains{};
++        const auto pan_ring = [&](const auto& ring, f32 layer_gain) {
++            if (layer_gain <= 0.0f) {
++                return;
++            }
++            const std::size_t n = ring.size();
++            for (std::size_t i = 0; i < n; ++i) {
++                const auto& [a0, s0] = ring[i];
++                const auto& [a1raw, s1] = ring[(i + 1) % n];
++                const f32 a1 = (i + 1 == n) ? a1raw + 360.0f : a1raw;
++                f32 a = az;
++                if (a < a0) {
++                    a += 360.0f;
++                }
++                if (a >= a0 && a <= a1) {
++                    const f32 f = (a - a0) / (a1 - a0);
++                    gains[s0] += layer_gain * std::cos(f * pi / 2.0f);
++                    gains[s1] += layer_gain * std::sin(f * pi / 2.0f);
++                    return;
++                }
++            }
++        };
++        const f32 t = std::clamp(el / 45.0f, 0.0f, 1.0f);
++        pan_ring(ear, std::cos(t * pi / 2.0f));
++        pan_ring(top, std::sin(t * pi / 2.0f));
++
++        const f32 vol = std::max(p.volume * object_gain, 0.0f);
++        for (std::size_t i = 0; i < gains.size(); ++i) {
++            const f32 g = gains[i] * vol;
++            if (g < 1e-4f) {
++                continue;
++            }
++            f32* mix = &overflow_mix[i * frames];
++            for (u32 n = 0; n < frames; ++n) {
++                mix[n] += g * p.samples[n];
++            }
++        }
++    }
++
++    void FlushOverflow(u32 frames) {
++        for (std::size_t i = 0; i < OverflowSpeakers.size(); ++i) {
++            const f32* mix = &overflow_mix[i * frames];
++            ISpatialAudioObject* target = overflow_statics[i].Get();
++            if (!target) {
++                // Shares the bed object; add on top of the bed written this pass.
++                const auto it =
++                    std::find(BedMap.begin(), BedMap.end(), OverflowSpeakers[i].type);
++                if (it == BedMap.end()) {
++                    continue;
++                }
++                f32* out = bed_buffers[static_cast<std::size_t>(it - BedMap.begin())];
++                if (out) {
++                    for (u32 n = 0; n < frames; ++n) {
++                        out[n] += mix[n];
++                    }
++                }
++                continue;
++            }
++            if (f32* out = GetObjectBuffer(target, frames)) {
++                std::copy_n(mix, frames, out);
++            }
++        }
++    }
++
++    f32* GetObjectBuffer(ISpatialAudioObject* obj, u32 frames) {
++        if (!obj) {
++            return nullptr;
++        }
++        BYTE* buffer = nullptr;
++        UINT32 bytes = 0;
++        if (FAILED(obj->GetBuffer(&buffer, &bytes)) || bytes < frames * sizeof(f32)) {
++            return nullptr;
++        }
++        // Remember bed buffers so overflow panning can add to them.
++        for (std::size_t c = 0; c < BedChannels; ++c) {
++            if (statics[c].Get() == obj) {
++                bed_buffers[c] = reinterpret_cast<f32*>(buffer);
++            }
++        }
++        return reinterpret_cast<f32*>(buffer);
++    }
++
++    struct ActiveObject {
++        ComPtr<ISpatialAudioObject> object;
++        bool seen;
++    };
++
++    ComPtr<IMMDevice> device;
++    ComPtr<ISpatialAudioClient> client;
++    ComPtr<ISpatialAudioObjectRenderStream> stream;
++    std::array<ComPtr<ISpatialAudioObject>, BedChannels> statics;
++    std::array<ComPtr<ISpatialAudioObject>, OverflowSpeakers.size()> overflow_statics;
++    std::array<f32*, BedChannels> bed_buffers{};
++    std::array<std::array<f32, 3>, OverflowSpeakers.size()> speaker_vectors{};
++    std::unordered_map<u64, ActiveObject> objects;
++    std::unordered_map<u64, Decorrelator> decorrelators;
++    struct SmoothState {
++        Spatial::Position pos;
++        u64 last_pass;
++    };
++    std::unordered_map<u64, SmoothState> smoothed;
++    u64 pass_counter{};
++    std::unordered_map<u64, RearCompensation> rear_eq;
++    std::vector<Pending> pending;
++    std::vector<s16> bed;
++    std::vector<f32> overflow_mix;
++    std::unique_ptr<Spatial::TestObjectSource> test_source;
++    WAVEFORMATEX format{};
++    HANDLE event{};
++    bool solo_objects{false};
++    f32 object_gain{1.0f};
++    bool bed_mode{false};
++    f32 object_distance{DefaultObjectDistance};
++    f32 rear_eq_db{0.0f};
++    bool f3_was_down{false};
++    f32 cue_freq{0.0f};
++    f32 cue_phase{0.0f};
++    u32 cue_left{0};
++    f32 height_scale{1.0f};
++    u64 passes{};
++    u32 heartbeat{};
++    u64 wait_timeouts{};
++    bool owns_objects;
++    std::jthread worker;
++};
++
++/// Capture streams are not handled by this backend.
++class SpatialNullStream final : public SinkStream {
++public:
++    using SinkStream::SinkStream;
++    void AppendBuffer(SinkBuffer&, std::span<s16>) override {}
++    std::vector<s16> ReleaseBuffer(u64) override {
++        return {};
++    }
++};
++
++} // namespace
++
++SpatialSink::SpatialSink(std::string_view device_id_) : device_id{device_id_} {
++    device_channels = BedChannels;
++}
++
++SpatialSink::~SpatialSink() {
++    CloseStreams();
++}
++
++SinkStream* SpatialSink::AcquireSinkStream(Host& system, u32 system_channels_,
++                                           const std::string& name, StreamType type) {
++    system_channels = system_channels_;
++    if (type == StreamType::In) {
++        auto& s = streams.emplace_back(std::make_unique<SpatialNullStream>(system, type));
++        return s.get();
++    }
++    // COM must be initialised on this thread to enumerate devices.
++    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
++    auto device = FindDevice(device_id);
++    if (SUCCEEDED(com)) {
++        CoUninitialize();
++    }
++    const bool owns = type == StreamType::Render && !objects_claimed;
++    objects_claimed |= owns;
++    auto& s = streams.emplace_back(std::make_unique<SpatialSinkStream>(
++        system, type, system_channels_, std::move(device), owns, name));
++    s->SetDeviceVolume(device_volume);
++    return s.get();
++}
++
++void SpatialSink::CloseStream(SinkStream* stream) {
++    std::erase_if(streams, [stream](const auto& s) { return s.get() == stream; });
++}
++
++void SpatialSink::CloseStreams() {
++    streams.clear();
++    objects_claimed = false;
++}
++
++f32 SpatialSink::GetDeviceVolume() const {
++    return device_volume;
++}
++
++void SpatialSink::SetDeviceVolume(f32 volume) {
++    device_volume = volume;
++    for (auto& s : streams) {
++        s->SetDeviceVolume(volume);
++    }
++}
++
++void SpatialSink::SetSystemVolume(f32 volume) {
++    for (auto& s : streams) {
++        s->SetSystemVolume(volume);
++    }
++}
++
++void SpatialSink::SetObjectSource(Spatial::ObjectSource* source) {
++    g_object_source.store(source);
++}
++
++std::vector<std::string> ListSpatialSinkDevices(bool capture) {
++    std::vector<std::string> names;
++    if (capture) {
++        return names;
++    }
++    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
++    ComPtr<IMMDeviceEnumerator> enumerator;
++    ComPtr<IMMDeviceCollection> devices;
++    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
++                                   IID_PPV_ARGS(&enumerator))) &&
++        SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices))) {
++        UINT count = 0;
++        devices->GetCount(&count);
++        for (UINT i = 0; i < count; ++i) {
++            ComPtr<IMMDevice> d;
++            if (SUCCEEDED(devices->Item(i, &d)) && SupportsObjects(d.Get())) {
++                names.push_back(FriendlyName(d.Get()));
++            }
++        }
++    }
++    if (SUCCEEDED(com)) {
++        CoUninitialize();
++    }
++    return names;
++}
++
++u32 GetSpatialLatency() {
++    // Spatial render passes are 10 ms (480 frames at 48 kHz) on current Windows builds.
++    return 480;
++}
++
++} // namespace AudioCore::Sink
+diff --git a/src/audio_core/sink/spatial_sink.h b/src/audio_core/sink/spatial_sink.h
+new file mode 100644
+index 0000000..c9725b5
+--- /dev/null
++++ b/src/audio_core/sink/spatial_sink.h
+@@ -0,0 +1,54 @@
++// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#pragma once
++
++#include <memory>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "audio_core/sink/sink.h"
++
++namespace AudioCore::Spatial {
++class ObjectSource;
++}
++
++namespace AudioCore::Sink {
++
++/// Output sink using Windows Spatial Audio (ISpatialAudioClient).
++///
++/// The game's channel mix is written to static bed objects on its native channels only
++/// (FL FR C LFE + Switch surrounds -> side surrounds). Nothing is upmixed, and height bed
++/// channels stay unused. Positional sounds from the ObjectSource become dynamic audio objects
++/// with real 3D positions, which the active endpoint renderer (Dolby Atmos for Home Theater /
++/// Headphones, DTS:X, Windows Sonic) encodes natively.
++class SpatialSink final : public Sink {
++public:
++    explicit SpatialSink(std::string_view device_id);
++    ~SpatialSink() override;
++
++    SinkStream* AcquireSinkStream(Host& system, u32 system_channels, const std::string& name,
++                                  StreamType type) override;
++    void CloseStream(SinkStream* stream) override;
++    void CloseStreams() override;
++    f32 GetDeviceVolume() const override;
++    void SetDeviceVolume(f32 volume) override;
++    void SetSystemVolume(f32 volume) override;
++
++    /// Object provider for the render stream that owns dynamic objects. Not owned.
++    static void SetObjectSource(Spatial::ObjectSource* source);
++
++private:
++    std::string device_id;
++    std::vector<std::unique_ptr<SinkStream>> streams;
++    bool objects_claimed{false};
++};
++
++/// Render endpoints that currently have a spatial audio format enabled.
++std::vector<std::string> ListSpatialSinkDevices(bool capture);
++
++/// Nominal latency of the backend, in samples at 48 kHz.
++u32 GetSpatialLatency();
++
++} // namespace AudioCore::Sink
+diff --git a/src/audio_core/spatial/object_bus.cpp b/src/audio_core/spatial/object_bus.cpp
+new file mode 100644
+index 0000000..d1e770c
+--- /dev/null
++++ b/src/audio_core/spatial/object_bus.cpp
+@@ -0,0 +1,191 @@
++// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#include "audio_core/spatial/object_bus.h"
++
++#include <algorithm>
++
++#include "common/logging.h"
++
++namespace AudioCore::Spatial {
++
++ObjectBus& ObjectBus::Get() {
++    static ObjectBus instance;
++    return instance;
++}
++
++void ObjectBus::SetPlacement(u32 voice_id, const Placement& placement) {
++    std::unique_lock lk{placement_mutex};
++    auto& p = placements[voice_id];
++    p = placement;
++    p.updated = std::chrono::steady_clock::now();
++}
++
++void ObjectBus::CountPlacedVoice(u32 channel_count) {
++    (channel_count == 1 ? placed_mono : placed_multi).fetch_add(1, std::memory_order_relaxed);
++}
++
++void ObjectBus::CountSends(u32 dry, u32 wet) {
++    sends_dry.fetch_add(dry, std::memory_order_relaxed);
++    sends_wet.fetch_add(wet, std::memory_order_relaxed);
++}
++
++bool ObjectBus::ToggleEnabled() {
++    const bool now_on = !enabled.load();
++    enabled.store(now_on);
++    toggle_cue.store(now_on ? 1 : 2);
++    LOG_INFO(Audio_Sink, "Spatial audio {}", now_on ? "ENABLED" : "DISABLED (vanilla mix)");
++    return now_on;
++}
++
++f32 ObjectBus::GetBedShare(u32 voice_id) const {
++    std::shared_lock lk{placement_mutex};
++    const auto it = placements.find(voice_id);
++    return it != placements.end() ? it->second.bed_share : 0.0f;
++}
++
++void ObjectBus::SetGain(u32 voice_id, f32 gain) {
++    std::unique_lock lk{placement_mutex};
++    gains[voice_id] = gain;
++}
++
++void ObjectBus::ClearPlacement(u32 voice_id) {
++    std::unique_lock lk{placement_mutex};
++    placements.erase(voice_id);
++    gains.erase(voice_id);
++}
++
++void ObjectBus::ClearAllPlacements() {
++    std::unique_lock lk{placement_mutex};
++    placements.clear();
++    gains.clear();
++}
++
++bool ObjectBus::IsPlaced(u32 voice_id) const {
++    if (!enabled.load(std::memory_order_relaxed)) {
++        return false;
++    }
++    std::shared_lock lk{placement_mutex};
++    const auto it = placements.find(voice_id);
++    return it != placements.end() &&
++           std::chrono::steady_clock::now() - it->second.updated < PlacementTimeout;
++}
++
++void ObjectBus::Write(u32 voice_id, std::span<const s32> mix_samples) {
++    Placement placement;
++    {
++        std::shared_lock lk{placement_mutex};
++        const auto it = placements.find(voice_id);
++        if (it == placements.end() ||
++            std::chrono::steady_clock::now() - it->second.updated >= PlacementTimeout) {
++            return;
++        }
++        placement = it->second;
++        const auto g = gains.find(voice_id);
++        placement.volume = (g != gains.end() ? g->second : 1.0f) * placement.object_share;
++    }
++    Entry entry{
++        .key = (static_cast<u64>(placement.serial) << 32) | voice_id,
++        .placement = placement,
++        .samples = std::vector<f32>(mix_samples.size()),
++    };
++    for (std::size_t i = 0; i < mix_samples.size(); ++i) {
++        entry.samples[i] = static_cast<f32>(mix_samples[i]) * (1.0f / 32768.0f);
++    }
++    building.entries.push_back(std::move(entry));
++}
++
++void ObjectBus::EndFrame(u32 session_id, u32 sample_count) {
++    // Only the first renderer session feeds the sink's object stream.
++    if (session_id != 0) {
++        building = {};
++        return;
++    }
++    // Frames with no tagged voices still advance the timeline.
++    building.frames = sample_count;
++    const auto now = std::chrono::steady_clock::now();
++    if (now - last_diag > std::chrono::seconds(5)) {
++        last_diag = now;
++        LOG_INFO(Audio_Sink,
++                 "Spatial bus 5s: placed voice-commands mono={} multichannel={}; object sends: "
++                 "dry replaced={} effect kept={}; queue max-depth={} dropped={}",
++                 placed_mono.exchange(0), placed_multi.exchange(0), sends_dry.exchange(0),
++                 sends_wet.exchange(0), max_depth, dropped_packets);
++        max_depth = 0;
++        dropped_packets = 0;
++    }
++    {
++        std::scoped_lock lk{queue_mutex};
++        while (queue.size() >= MaxQueuedPackets) {
++            queue.pop_front();
++            head_offset = 0;
++            ++dropped_packets;
++        }
++        queue.push_back(std::move(building));
++        max_depth = std::max(max_depth, queue.size());
++    }
++    building = {};
++}
++
++void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
++                       const std::function<void(const ObjectBlock&)>& emit) {
++    for (auto& [key, buf] : scratch) {
++        buf.clear();
++    }
++    scratch_placement.clear();
++
++    u32 written = 0;
++    {
++        std::scoped_lock lk{queue_mutex};
++        while (written < frames && !queue.empty()) {
++            Packet& p = queue.front();
++            const u32 take = std::min(frames - written, p.frames - head_offset);
++            for (const Entry& e : p.entries) {
++                auto& buf = scratch[e.key];
++                if (buf.size() != frames) {
++                    buf.assign(frames, 0.0f);
++                }
++                const u32 avail = static_cast<u32>(e.samples.size());
++                for (u32 n = 0; n < take; ++n) {
++                    const u32 src = head_offset + n;
++                    buf[written + n] = src < avail ? e.samples[src] : 0.0f;
++                }
++                scratch_placement[e.key] = e.placement; // latest position in the pass
++            }
++            written += take;
++            head_offset += take;
++            if (head_offset >= p.frames) {
++                queue.pop_front();
++                head_offset = 0;
++            }
++        }
++    }
++
++    for (const auto& [key, placement] : scratch_placement) {
++        if (placement.count <= 1) {
++            emit(ObjectBlock{
++                .key = key,
++                .position = placement.position,
++                .volume = placement.volume,
++                .priority = placement.priority,
++                .samples = scratch[key],
++            });
++            continue;
++        }
++        // Multi-point sound: one object per emitter point, sharing the voice's audio.
++        for (u32 k = 0; k < placement.count && k < MaxPlacementPoints; ++k) {
++            emit(ObjectBlock{
++                .key = key ^ (static_cast<u64>(k) << 60),
++                .position = placement.points[k],
++                .volume = placement.volume * placement.weights[k],
++                .priority = placement.priority,
++                .samples = scratch[key],
++            });
++        }
++    }
++
++    // Drop buffers of sounds that ended so the map doesn't grow without bound.
++    std::erase_if(scratch, [this](const auto& kv) { return !scratch_placement.contains(kv.first); });
++}
++
++} // namespace AudioCore::Spatial
+diff --git a/src/audio_core/spatial/object_bus.h b/src/audio_core/spatial/object_bus.h
+new file mode 100644
+index 0000000..25619ab
+--- /dev/null
++++ b/src/audio_core/spatial/object_bus.h
+@@ -0,0 +1,131 @@
++// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <deque>
++#include <mutex>
++#include <shared_mutex>
++#include <span>
++#include <unordered_map>
++#include <vector>
++
++#include "audio_core/spatial/object_source.h"
++
++namespace AudioCore::Spatial {
++
++/// Where the game wants a voice placed, as reported by the in-game plugin.
++/// Up to this many emitter points per voice (e.g. a sound with two waterfalls).
++constexpr u32 MaxPlacementPoints = 4;
++
++struct Placement {
++    Position position{};
++    /// All emitter points of the sound (position is the nearest). When count > 1 the voice is
++    /// rendered as one object per point, its power split by weights (sum of squares = 1).
++    std::array<Position, MaxPlacementPoints> points{};
++    std::array<f32, MaxPlacementPoints> weights{};
++    u32 count{0};
++    /// Width handling: the object carries object_share of the amplitude and TotK's own 5.1 pan
++    /// keeps bed_share (object_share^2 + bed_share^2 = 1). Point sources: 1 / 0.
++    f32 object_share{1.0f};
++    f32 bed_share{0.0f};
++    f32 volume{1.0f};
++    f32 priority{0.0f};
++    /// Bumped by the plugin each time the voice slot starts a new sound, so a reused
++    /// renderer voice id never inherits another sound's object.
++    u32 serial{};
++    /// Last time the game refreshed this placement; stale placements are ignored.
++    std::chrono::steady_clock::time_point updated{};
++};
++
++/// Carries dry, unpanned voice audio from the audio renderer to the spatial sink.
++///
++/// - Placement: written by the `spatial:u` service (game thread), read by the command generator
++///   and the renderer.
++/// - Audio: every renderer frame, tagged voices write their post-volume mono buffer
++///   (Write), and EndFrame pushes one packet. The sink pops packets in order with the
++///   same cadence as the bed, so objects stay sample-aligned with the channel mix.
++class ObjectBus final : public ObjectSource {
++public:
++    static ObjectBus& Get();
++
++    // ---- placement (spatial:u service) ----
++    void SetPlacement(u32 voice_id, const Placement& placement);
++    void ClearPlacement(u32 voice_id);
++    void ClearAllPlacements();
++    bool IsPlaced(u32 voice_id) const;
++    /// Overall dry gain the game requested for this voice (from its mix volumes), applied as
++    /// the object's volume so TotK's distance attenuation and mix levels are preserved.
++    void SetGain(u32 voice_id, f32 gain);
++    /// Fraction of the game's dry pan to keep for a placed voice (0 for point sources).
++    f32 GetBedShare(u32 voice_id) const;
++
++    /// Diagnostics: count placed voices by channel count (logged every few seconds).
++    void CountPlacedVoice(u32 channel_count);
++    /// Diagnostics: dry sends replaced by objects vs effect sends kept, per voice channel.
++    void CountSends(u32 dry, u32 wet);
++
++    /// A/B switch: when disabled, nothing is placed and the game's own mix plays (vanilla).
++    bool ToggleEnabled();
++    bool IsEnabled() const {
++        return enabled.load(std::memory_order_relaxed);
++    }
++    /// Pending audible cue for the last toggle: 1 = turned on, 2 = turned off, 0 = none.
++    /// Consumed by the spatial sink.
++    int TakeToggleCue() {
++        return toggle_cue.exchange(0);
++    }
++
++    /// Placements not refreshed for this long are treated as gone.
++    static constexpr std::chrono::milliseconds PlacementTimeout{300};
++
++    // ---- producer (audio renderer DSP thread) ----
++    void Write(u32 voice_id, std::span<const s32> mix_samples);
++    void EndFrame(u32 session_id, u32 sample_count);
++
++    // ---- consumer (spatial sink render thread) ----
++    void Render(u32 frames, u32 sample_rate,
++                const std::function<void(const ObjectBlock&)>& emit) override;
++
++private:
++    struct Entry {
++        u64 key;
++        Placement placement;
++        std::vector<f32> samples;
++    };
++    struct Packet {
++        std::vector<Entry> entries;
++        u32 frames{};
++    };
++
++    /// Latency cap: never hold more than ~40 ms of renderer frames (8 x 5 ms) for the sink, so
++    /// positioned sounds cannot drift behind the channel bed. Oldest audio is dropped first.
++    static constexpr std::size_t MaxQueuedPackets = 8;
++    std::size_t max_depth{};
++    u64 dropped_packets{};
++
++    mutable std::shared_mutex placement_mutex;
++    std::unordered_map<u32, Placement> placements;
++    std::unordered_map<u32, f32> gains;
++    std::atomic<u64> placed_mono{};
++    std::atomic<u64> placed_multi{};
++    std::atomic<u64> sends_dry{};
++    std::atomic<u64> sends_wet{};
++    std::atomic<bool> enabled{true};
++    std::atomic<int> toggle_cue{0};
++    std::chrono::steady_clock::time_point last_diag{};
++
++    Packet building; // producer-thread only
++
++    std::mutex queue_mutex;
++    std::deque<Packet> queue;
++    u32 head_offset{}; // frames of queue.front() already consumed
++
++    std::unordered_map<u64, std::vector<f32>> scratch; // consumer-thread only
++    std::unordered_map<u64, Placement> scratch_placement;
++};
++
++} // namespace AudioCore::Spatial
+diff --git a/src/audio_core/spatial/object_source.h b/src/audio_core/spatial/object_source.h
+new file mode 100644
+index 0000000..5cf095b
+--- /dev/null
++++ b/src/audio_core/spatial/object_source.h
+@@ -0,0 +1,45 @@
++// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#pragma once
++
++#include <array>
++#include <functional>
++#include <span>
++
++#include "common/common_types.h"
++
++namespace AudioCore::Spatial {
++
++/// Listener-relative position in meters, in Windows Spatial Audio axes:
++/// +x right, +y up, -z forward.
++using Position = std::array<f32, 3>;
++
++/// One block of mono audio for a positional object, rendered for the current
++/// spatial-audio pass.
++struct ObjectBlock {
++    /// Stable id for the lifetime of the sound (e.g. renderer voice id + generation).
++    u64 key;
++    Position position;
++    /// Linear gain applied by the endpoint renderer (0..1).
++    f32 volume;
++    /// Higher wins when the endpoint has fewer dynamic objects than active sounds.
++    f32 priority;
++    /// Exactly `frames` mono float samples, valid until the visitor returns.
++    std::span<const f32> samples;
++};
++
++/// Supplies positional audio to the spatial sink. Called on the sink's render
++/// thread once per pass, with the same frame count the static bed is pulled with,
++/// so objects and bed stay sample-aligned.
++class ObjectSource {
++public:
++    virtual ~ObjectSource() = default;
++
++    /// Produce `frames` samples for every active object and pass each block to `emit`.
++    /// Objects not emitted in a pass are treated as ended.
++    virtual void Render(u32 frames, u32 sample_rate,
++                        const std::function<void(const ObjectBlock&)>& emit) = 0;
++};
++
++} // namespace AudioCore::Spatial
+diff --git a/src/audio_core/spatial/test_source.h b/src/audio_core/spatial/test_source.h
+new file mode 100644
+index 0000000..5331522
+--- /dev/null
++++ b/src/audio_core/spatial/test_source.h
+@@ -0,0 +1,70 @@
++// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#pragma once
++
++#include <cmath>
++#include <numbers>
++#include <vector>
++
++#include "audio_core/spatial/object_source.h"
++
++namespace AudioCore::Spatial {
++
++/// Diagnostic objects for verifying a real object-audio path end to end:
++///  0: pulsed tone circling the listener at ear level (2 m, 8 s per lap)
++///  1: pulsed tone sweeping front -> directly overhead -> behind (needs height speakers)
++///  2: pulsed tone circling below ear level
++/// Enable with EDEN_SPATIAL_TEST=1.
++class TestObjectSource final : public ObjectSource {
++public:
++    void Render(u32 frames, u32 sample_rate,
++                const std::function<void(const ObjectBlock&)>& emit) override {
++        constexpr f32 two_pi = 2.0f * std::numbers::pi_v<f32>;
++        const f32 dt = 1.0f / static_cast<f32>(sample_rate);
++        const f32 t = static_cast<f32>(time_samples) * dt;
++
++        for (u32 i = 0; i < 3; ++i) {
++            auto& buf = buffers[i];
++            buf.resize(frames);
++            const f32 freq = 330.0f * static_cast<f32>(i + 1);
++            for (u32 n = 0; n < frames; ++n) {
++                const f32 ts = t + static_cast<f32>(n) * dt;
++                // 4 Hz pulse so localisation cues are easy to hear.
++                const f32 env = std::fmod(ts * 4.0f + static_cast<f32>(i) * 0.33f, 1.0f) < 0.5f
++                                    ? 0.25f
++                                    : 0.0f;
++                phase[i] = std::fmod(phase[i] + two_pi * freq * dt, two_pi);
++                buf[n] = env * std::sin(phase[i]);
++            }
++
++            Position pos{};
++            if (i == 0) {
++                const f32 a = two_pi * t / 8.0f;
++                pos = {2.0f * std::sin(a), 0.0f, -2.0f * std::cos(a)};
++            } else if (i == 1) {
++                const f32 a = std::numbers::pi_v<f32> * (0.5f + 0.5f * std::sin(two_pi * t / 10.0f));
++                pos = {0.0f, 2.0f * std::sin(a), -2.0f * std::cos(a)};
++            } else {
++                const f32 a = -two_pi * t / 12.0f;
++                pos = {2.0f * std::sin(a), -1.2f, -2.0f * std::cos(a)};
++            }
++
++            emit(ObjectBlock{
++                .key = 0x7E57'0000ull + i,
++                .position = pos,
++                .volume = 1.0f,
++                .priority = 1.0f,
++                .samples = buf,
++            });
++        }
++        time_samples += frames;
++    }
++
++private:
++    u64 time_samples{};
++    std::array<f32, 3> phase{};
++    std::array<std::vector<f32>, 3> buffers;
++};
++
++} // namespace AudioCore::Spatial
 diff --git a/src/common/settings_enums.h b/src/common/settings_enums.h
 index aba53e9..95d25be 100644
 --- a/src/common/settings_enums.h
@@ -451,6 +1918,867 @@ index c7141fd..9460d7e 100644
      auto& kernel = system.Kernel();
      auto& process = GetCurrentProcess(kernel);
      std::array<uint64_t, 8> args;
+diff --git a/src/core/hle/kernel/svc/svc_totk_spatial.cpp b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
+new file mode 100644
+index 0000000..1529e96
+--- /dev/null
++++ b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
+@@ -0,0 +1,821 @@
++// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// Emulator-side hooks that give TotK's positional sounds their real 3D positions.
++//
++// Hook "point" runs where TotK's sound engine has just computed one emitter point and the
++// listener for a contributor entry (FUN_7100a5ca2c in 1.0.0, FUN_710098ab84 in 1.1.0). We record, per entry, the nearest
++// emitter point in listener space.
++//
++// Hook "sound" runs at the start of TotK's per-sound gain builder (FUN_71009c67b8 in 1.0.0).
++// It resolves the sound's contributor entries to the recorded point and tags every voice of the
++// sound (by renderer node id) with that position, so the audio renderer can turn the voice into a
++// Windows Spatial Audio object.
++//
++// TotK listener space is +x right, +y up, -z forward: the same convention as Windows Spatial
++// Audio, so positions pass through unchanged.
++
++#include "core/hle/kernel/svc/svc_totk_spatial.h"
++
++#include <array>
++#include <cstdlib>
++#include <bit>
++#include <chrono>
++#include <cmath>
++#include <mutex>
++#include <algorithm>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include <format>
++
++#include "audio_core/spatial/object_bus.h"
++#include "common/logging.h"
++#include "core/arm/arm_interface.h"
++#include "core/core.h"
++#include "core/hle/kernel/k_process.h"
++#include "core/hle/kernel/kernel.h"
++#include "core/hle/kernel/physical_core.h"
++#include "core/hle/kernel/svc_types.h"
++#include "core/memory.h"
++
++namespace Kernel::Svc {
++namespace {
++
++using Clock = std::chrono::steady_clock;
++
++/// Per-version layout. All offsets were traced on the running game (see docs/ARCHITECTURE.md).
++struct Layout {
++    // --- point hook: replaces `ldp s0, s1, [x29, #-0x88]` ---
++    s64 emitter_fp_offset;  // emitter world position (3 floats) at [x29 + this]
++    s64 listener_fp_offset; // listener world position (3 floats) at [x29 + this]
++    u32 entry_reg;          // register holding the contributor entry
++    u32 listener_reg;       // register holding the listener 3x4 world matrix
++    // --- sound hook: replaces `sub sp, sp, #imm` ---
++    u64 sound_prologue_sp;  // the #imm of that sub
++    u64 sound_3d;           // sound -> 3D object
++    u64 sound3d_entries;    // 3D object -> {u32 count; u32 pad; u64 entries[]}
++    u64 sound_holder;       // sound -> holder; holder+8 -> voice holder
++    u64 holder_voice;       // voice holder -> sound voice
++    u64 voice_list_head;    // sound voice -> first channel node
++    u64 voice_list_count;   // sound voice -> u32 channel count
++    u64 voice_list_delta;   // sound voice -> s32 node-to-object delta
++    u64 channel_voicetype;  // channel object -> nn::audio::VoiceType (first field: VoiceInfo*)
++    u64 voiceinfo_node_id;  // VoiceInfo -> u32 renderer node id
++};
++
++constexpr Layout Totk100{
++    .emitter_fp_offset = -0x88,
++    .listener_fp_offset = -0xd8,
++    .entry_reg = 27,
++    .listener_reg = 24,
++    .sound_prologue_sp = 0xd0,
++    .sound_3d = 0x140,
++    .sound3d_entries = 0x80,
++    .sound_holder = 0xe8,
++    .holder_voice = 0xe0,
++    .voice_list_head = 0xf8,
++    .voice_list_count = 0x100,
++    .voice_list_delta = 0x104,
++    .channel_voicetype = 0x80,
++    .voiceinfo_node_id = 0x44,
++};
++
++// TotK 1.1.0 (main D5AD6AC7...): same structs and SDK (B9046C31) as 1.0.0. The point hook lives in
++// FUN_710098ab84 at 0x710098b010 with a different frame layout and the entry in x26; the sound
++// hook is FUN_71009d586c, whose prologue reserves 0xe0.
++constexpr Layout Totk110{
++    .emitter_fp_offset = -0x98,
++    .listener_fp_offset = -0xc8,
++    .entry_reg = 26,
++    .listener_reg = 24,
++    .sound_prologue_sp = 0xe0,
++    .sound_3d = 0x140,
++    .sound3d_entries = 0x80,
++    .sound_holder = 0xe8,
++    .holder_voice = 0xe0,
++    .voice_list_head = 0xf8,
++    .voice_list_count = 0x100,
++    .voice_list_delta = 0x104,
++    .channel_voicetype = 0x80,
++    .voiceinfo_node_id = 0x44,
++};
++
++const Layout* LayoutFor(u32 imm) {
++    switch (imm) {
++    case 0xE0:
++    case 0xE1:
++        return &Totk100;
++    case 0xE4:
++        return &Totk100;
++    case 0xE2:
++    case 0xE3:
++        return &Totk110;
++    default:
++        return nullptr;
++    }
++}
++
++struct Point {
++    AudioCore::Spatial::Position local{};
++    f32 distance{};
++    Clock::time_point time{};
++    // Every distinct emitter point of this update (an entry can have several, e.g. two
++    // waterfalls of one sound). Nearest first is not guaranteed.
++    std::array<AudioCore::Spatial::Position, AudioCore::Spatial::MaxPlacementPoints> pts{};
++    std::array<f32, AudioCore::Spatial::MaxPlacementPoints> pts_dist{};
++    u32 n{0};
++    u64 emitter_matrix{}; // diagnostics: emitter 3x4 matrix the point came from (x3)
++    std::array<u64, 31> regs{}; // diagnostics: x0..x28, fp, sp at the point hook
++};
++
++/// Adds a point to `p`, merging near-duplicates and keeping the nearest MaxPlacementPoints.
++void AddPoint(Point& p, const AudioCore::Spatial::Position& pos, f32 dist) {
++    constexpr f32 merge_sq = 0.75f * 0.75f;
++    for (u32 i = 0; i < p.n; ++i) {
++        const f32 dx = p.pts[i][0] - pos[0], dy = p.pts[i][1] - pos[1], dz = p.pts[i][2] - pos[2];
++        if (dx * dx + dy * dy + dz * dz < merge_sq) {
++            if (dist < p.pts_dist[i]) {
++                p.pts[i] = pos;
++                p.pts_dist[i] = dist;
++            }
++            return;
++        }
++    }
++    if (p.n < p.pts.size()) {
++        p.pts[p.n] = pos;
++        p.pts_dist[p.n] = dist;
++        ++p.n;
++        return;
++    }
++    u32 far = 0;
++    for (u32 i = 1; i < p.n; ++i) {
++        if (p.pts_dist[i] > p.pts_dist[far]) {
++            far = i;
++        }
++    }
++    if (dist < p.pts_dist[far]) {
++        p.pts[far] = pos;
++        p.pts_dist[far] = dist;
++    }
++}
++
++/// Camera listener (listener 1), refreshed by every point hook. All object positions are expressed
++/// in this frame, because the player hears from the camera.
++struct Camera {
++    std::array<f32, 12> m{}; // row-major 3x4 world matrix
++    std::array<f32, 3> pos{};
++    Clock::time_point time{};
++} g_camera;
++
++std::mutex g_points_mutex;
++std::unordered_map<u64, Point> g_points; // contributor entry -> nearest point this update
++std::unordered_map<u32, u32> g_serials;  // node id -> serial of the sound currently on it
++std::unordered_map<u32, u64> g_owner;    // node id -> sound object last seen on it
++
++// Diagnostics, logged every few seconds.
++struct Stats {
++    u64 points{}, listener2{}, fallback{}, followed{}, follow_far{}, follow_seen{}, misses{}, sounds{},
++        multipoint{}, wide{},
++        with_3d{}, with_entries{}, with_point{}, with_voice{}, voices{};
++    f64 follow_dist_sum{};
++    u64 sound_types[4]{};
++    Clock::time_point last{};
++} g_stats;
++
++void MaybeLogStats() {
++    const auto now = Clock::now();
++    if (now - g_stats.last < std::chrono::seconds(5)) {
++        return;
++    }
++    if (g_stats.last != Clock::time_point{}) {
++        LOG_INFO(Kernel_SVC,
++                 "TotK spatial 5s: point-hooks={} listener2-hooks={} fallback-positioned={} (via +0x168: {}, "
++                 "too-far: {}, avg-dist {:.1f}m) multi-point={} wide={} sound-hooks={} 3d={} entries={} positioned={} "
++                 "voiced={} voices-tagged={} tracked-entries={}",
++                 g_stats.points, g_stats.listener2, g_stats.fallback, g_stats.followed,
++                 g_stats.follow_far,
++                 g_stats.follow_seen ? g_stats.follow_dist_sum / g_stats.follow_seen : 0.0,
++                 g_stats.multipoint, g_stats.wide, g_stats.sounds, g_stats.with_3d, g_stats.with_entries,
++                 g_stats.with_point, g_stats.with_voice, g_stats.voices, g_points.size());
++    }
++    g_stats = Stats{};
++    g_stats.last = now;
++}
++
++f32 AsF32(u32 bits) {
++    return std::bit_cast<f32>(bits);
++}
++
++f32 ReadF32(Core::Memory::Memory& mem, u64 addr) {
++    return AsF32(mem.Read32(addr));
++}
++
++/// World offset -> listener space (+x right, +y up, -z forward, Windows Spatial Audio axes).
++/// By default the listener is the camera, full orientation included (as in Atmos games).
++/// EDEN_SPATIAL_LEVEL_LISTENER=1 keeps it level instead: the camera's heading without its pitch
++/// or roll, so tilting the camera does not swing sounds up or down.
++/// `m` is the camera's row-major 3x4 world matrix; its columns are the camera axes.
++AudioCore::Spatial::Position ToListener(const std::array<f32, 12>& m, const std::array<f32, 3>& d) {
++    static const bool level = [] {
++        const char* v = std::getenv("EDEN_SPATIAL_LEVEL_LISTENER");
++        return v && v[0] == '1';
++    }();
++    if (!level) {
++        return {m[0] * d[0] + m[4] * d[1] + m[8] * d[2], m[1] * d[0] + m[5] * d[1] + m[9] * d[2],
++                m[2] * d[0] + m[6] * d[1] + m[10] * d[2]};
++    }
++    // Camera forward is -Z (third column, negated); flatten it onto the horizontal plane.
++    f32 fx = -m[2], fz = -m[10];
++    f32 fl = std::sqrt(fx * fx + fz * fz);
++    if (fl < 1e-4f) {
++        // Looking straight up/down: fall back to the camera's up vector projected flat.
++        fx = m[1];
++        fz = m[9];
++        fl = std::max(std::sqrt(fx * fx + fz * fz), 1e-4f);
++    }
++    fx /= fl;
++    fz /= fl;
++    // right = forward x up(0,1,0) = (-fz, 0, fx)
++    const f32 rx = -fz, rz = fx;
++    return {d[0] * rx + d[2] * rz, d[1], -(d[0] * fx + d[2] * fz)};
++}
++
++void HookPoint(Core::System& system, const Layout& L, ThreadContext& ctx) {
++    auto& mem = system.ApplicationMemory();
++    const u64 fp = ctx.fp;
++
++    // Emulate the replaced instruction: ldp s0, s1, [x29, #-0x88]
++    const u32 s0 = mem.Read32(fp + L.emitter_fp_offset);
++    const u32 s1 = mem.Read32(fp + L.emitter_fp_offset + 4);
++    ctx.v[0] = {s0, 0};
++    ctx.v[1] = {s1, 0};
++
++    const u64 entry = ctx.r[L.entry_reg];
++    const u64 listener = ctx.r[L.listener_reg];
++    if (entry == 0 || listener == 0) {
++        return;
++    }
++
++    const std::array<f32, 3> e{AsF32(s0), AsF32(s1), ReadF32(mem, fp + L.emitter_fp_offset + 8)};
++    const std::array<f32, 3> l{ReadF32(mem, fp + L.listener_fp_offset),
++                               ReadF32(mem, fp + L.listener_fp_offset + 4),
++                               ReadF32(mem, fp + L.listener_fp_offset + 8)};
++    std::array<f32, 12> m{};
++    for (u32 i = 0; i < 12; ++i) {
++        m[i] = ReadF32(mem, listener + 4 * i);
++    }
++    const std::array<f32, 3> d{e[0] - l[0], e[1] - l[1], e[2] - l[2]};
++    // Listener matrix is row-major 3x4 (rotation | translation); local = R^T * d.
++    AudioCore::Spatial::Position local = ToListener(m, d);
++    const f32 dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
++    if (!std::isfinite(dist) || dist > 5000.0f) {
++        return;
++    }
++
++    const auto now = Clock::now();
++    std::scoped_lock lk{g_points_mutex};
++    g_camera.m = m;
++    g_camera.pos = l;
++    g_camera.time = now;
++    ++g_stats.points;
++    MaybeLogStats();
++    auto& p = g_points[entry];
++    // Several emitter points can feed one entry (area sounds, paired waterfalls). Start a fresh
++    // set each update, track the nearest, and keep every distinct point.
++    if (now - p.time > std::chrono::milliseconds(20)) {
++        p = Point{};
++        p.local = local;
++        p.distance = dist;
++        p.time = now;
++        p.emitter_matrix = ctx.r[3];
++        for (u32 i = 0; i < 29; ++i) {
++            p.regs[i] = ctx.r[i];
++        }
++        p.regs[29] = ctx.fp;
++        p.regs[30] = ctx.sp;
++    } else if (dist < p.distance) {
++        p.local = local;
++        p.distance = dist;
++    }
++    AddPoint(p, local, dist);
++}
++
++/// Diagnostics: find a fixed pointer path sound -> ... -> emitter matrix, so positions can be read
++/// for every 3D sound directly. Breadth-first over the sound's pointer graph, depth <= 3.
++std::unordered_map<std::string, u32> g_paths;
++Clock::time_point g_paths_logged{};
++
++void FindEmitterPath(Core::Memory::Memory& mem, u64 sound, const Point& pt) {
++    const u64 target = pt.emitter_matrix;
++    struct Node {
++        u64 addr;
++        std::string path;
++    };
++    std::vector<Node> frontier{{sound, "sound"}};
++    for (int depth = 0; depth < 3; ++depth) {
++        std::vector<Node> next;
++        for (const auto& n : frontier) {
++            if (!mem.IsValidVirtualAddressRange(n.addr, 0x200)) {
++                continue;
++            }
++            for (u64 off = 0; off < 0x200; off += 8) {
++                const u64 q = mem.Read64(n.addr + off);
++                if (q == target || (q < target && target - q <= 0x80 && (target - q) % 4 == 0)) {
++                    const std::string path = n.path + std::format("->+{:#x}", off) +
++                                             (q == target ? "" : std::format(" (matrix at +{:#x})", target - q));
++                    ++g_paths[path];
++                }
++                // Any pointer the point hook had in a register (emitter object, list, params...).
++                for (u32 r = 0; r < 31; ++r) {
++                    const u64 v = pt.regs[r];
++                    if (v >= 0x2000000000 && v < 0x2200000000 && q == v && r != 3) {
++                        ++g_paths[n.path + std::format("->+{:#x} == point-hook {}", off,
++                                                       r == 29 ? std::string("fp")
++                                                               : r == 30 ? std::string("sp")
++                                                                         : std::format("x{}", r))];
++                    }
++                }
++                if (depth < 2 && ((q >= 0x2000000000 && q < 0x2200000000) ||
++                                  (q >= 0x80000000 && q < 0x100000000)) && next.size() < 256) {
++                    next.push_back({q, n.path + std::format("->+{:#x}", off)});
++                }
++            }
++        }
++        frontier = std::move(next);
++    }
++}
++
++/// Listener-2 (player-centred) emitter points. Only the emitter's world position is used; it is
++/// placed relative to the camera listener captured by HookPoint.
++struct Listener2Site {
++    s64 emitter_fp_offset; // emitter world position at [x29 + this]
++    u32 entry_reg;
++    // replaced instruction: ldr x<dst>, [x<base>, #imm]
++    u32 ldr_dst;
++    u32 ldr_base;
++    u64 ldr_imm;
++};
++
++constexpr Listener2Site Totk100Listener2{
++    .emitter_fp_offset = -0x58, .entry_reg = 26, .ldr_dst = 21, .ldr_base = 27, .ldr_imm = 0xb8};
++
++void HookListener2(Core::System& system, const Listener2Site& S, ThreadContext& ctx) {
++    auto& mem = system.ApplicationMemory();
++    ctx.r[S.ldr_dst] = mem.Read64(ctx.r[S.ldr_base] + S.ldr_imm);
++
++    const u64 entry = ctx.r[S.entry_reg];
++    if (entry == 0) {
++        return;
++    }
++    const u64 fp = ctx.fp;
++    const std::array<f32, 3> e{ReadF32(mem, fp + S.emitter_fp_offset),
++                               ReadF32(mem, fp + S.emitter_fp_offset + 4),
++                               ReadF32(mem, fp + S.emitter_fp_offset + 8)};
++    const auto now = Clock::now();
++    std::scoped_lock lk{g_points_mutex};
++    ++g_stats.listener2;
++    if (now - g_camera.time > std::chrono::milliseconds(250)) {
++        return; // no fresh camera yet
++    }
++    const auto& m = g_camera.m;
++    const std::array<f32, 3> d{e[0] - g_camera.pos[0], e[1] - g_camera.pos[1],
++                               e[2] - g_camera.pos[2]};
++    const AudioCore::Spatial::Position local = ToListener(m, d);
++    const f32 dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
++    if (!std::isfinite(dist) || dist > 5000.0f) {
++        return;
++    }
++    auto& p = g_points[entry];
++    if (now - p.time > std::chrono::milliseconds(20)) {
++        p = Point{};
++        p.local = local;
++        p.distance = dist;
++        p.time = now;
++    } else if (dist < p.distance) {
++        p.local = local;
++        p.distance = dist;
++    }
++    AddPoint(p, local, dist);
++}
++
++/// Fallback position for sounds whose contributor entries never reached the point hook: follow the
++/// panner -> emitter links found in game (sound+0x148 -> slot -> object, matrix at +0x20) and
++/// accept the nearest candidate that is a genuine rigid transform.
++bool IsRigid(const std::array<f32, 12>& m) {
++    for (const f32 v : m) {
++        if (!std::isfinite(v)) {
++            return false;
++        }
++    }
++    const auto dot = [&](int a, int b) {
++        return m[a] * m[b] + m[a + 4] * m[b + 4] + m[a + 8] * m[b + 8];
++    };
++    for (int c = 0; c < 3; ++c) {
++        if (std::abs(dot(c, c) - 1.0f) > 0.02f) {
++            return false; // column not unit length
++        }
++    }
++    if (std::abs(dot(0, 1)) > 0.02f || std::abs(dot(0, 2)) > 0.02f || std::abs(dot(1, 2)) > 0.02f) {
++        return false;
++    }
++    return std::abs(m[3]) < 20000.0f && std::abs(m[7]) < 20000.0f && std::abs(m[11]) < 20000.0f &&
++           (std::abs(m[3]) + std::abs(m[7]) + std::abs(m[11])) > 0.01f;
++}
++
++/// Diagnostics for sounds with no position: search the sound's pointer graph for rigid transforms
++/// and log the path plus distance from the camera, along with listener ids and panner class.
++struct MissStat {
++    u32 hits{};
++    f64 dist_sum{};
++};
++std::unordered_map<std::string, MissStat> g_miss_paths;
++std::unordered_map<std::string, u32> g_miss_kinds;
++Clock::time_point g_miss_logged{};
++
++void ProbeUnpositioned(Core::Memory::Memory& mem, u64 sound, u64 list_entries, u32 count) {
++    // listener ids and panner class
++    std::string kind = "listeners=";
++    for (u32 i = 0; i < count && i < 4; ++i) {
++        const u64 e = mem.Read64(list_entries + 8ull * i);
++        kind += e ? std::format("{}{}", mem.Read16(e + 2), (mem.Read8(e) & 1) ? "a" : "i") : "-";
++        kind += ",";
++    }
++    const u64 panner = mem.Read64(sound + 0x148);
++    kind += std::format(" panner-vt={:#x}", panner ? mem.Read64(panner) : 0);
++    ++g_miss_kinds[kind];
++
++    struct Node {
++        u64 addr;
++        std::string path;
++    };
++    std::vector<Node> frontier{{sound, "sound"}};
++    for (int depth = 0; depth < 3; ++depth) {
++        std::vector<Node> next;
++        for (const auto& n : frontier) {
++            if (!mem.IsValidVirtualAddressRange(n.addr, 0x200)) {
++                continue;
++            }
++            for (u64 off = 0; off < 0x200; off += 8) {
++                const u64 q = mem.Read64(n.addr + off);
++                if (q < 0x2000000000 || q >= 0x2200000000 || !mem.IsValidVirtualAddressRange(q, 0x90)) {
++                    continue;
++                }
++                for (u64 k = 0; k <= 0x60; k += 0x10) {
++                    std::array<f32, 12> m{};
++                    for (u32 i = 0; i < 12; ++i) {
++                        m[i] = ReadF32(mem, q + k + 4 * i);
++                    }
++                    if (!IsRigid(m)) {
++                        continue;
++                    }
++                    const f32 dx = m[3] - g_camera.pos[0], dy = m[7] - g_camera.pos[1],
++                              dz = m[11] - g_camera.pos[2];
++                    const f32 dist = std::sqrt(dx * dx + dy * dy + dz * dz);
++                    if (dist > 500.0f) {
++                        continue;
++                    }
++                    auto& st = g_miss_paths[n.path + std::format("->+{:#x} (matrix at +{:#x})", off, k)];
++                    ++st.hits;
++                    st.dist_sum += dist;
++                }
++                if (depth < 2 && next.size() < 192) {
++                    next.push_back({q, n.path + std::format("->+{:#x}", off)});
++                }
++            }
++        }
++        frontier = std::move(next);
++    }
++
++    const auto now = Clock::now();
++    if (now - g_miss_logged > std::chrono::seconds(10)) {
++        g_miss_logged = now;
++        std::vector<std::pair<u32, std::string>> top;
++        for (const auto& [path, st] : g_miss_paths) {
++            top.emplace_back(st.hits, std::format("{} avg-dist={:.1f}m", path, st.dist_sum / st.hits));
++        }
++        std::sort(top.rbegin(), top.rend());
++        for (size_t i = 0; i < top.size() && i < 12; ++i) {
++            LOG_INFO(Kernel_SVC, "TotK spatial MISS-path x{}: {}", top[i].first, top[i].second);
++        }
++        std::vector<std::pair<u32, std::string>> kinds;
++        for (const auto& [k, n] : g_miss_kinds) {
++            kinds.emplace_back(n, k);
++        }
++        std::sort(kinds.rbegin(), kinds.rend());
++        for (size_t i = 0; i < kinds.size() && i < 8; ++i) {
++            LOG_INFO(Kernel_SVC, "TotK spatial MISS-kind x{}: {}", kinds[i].first, kinds[i].second);
++        }
++    }
++}
++
++bool FallbackPosition(Core::Memory::Memory& mem, u64 sound, Point& out) {
++    if (Clock::now() - g_camera.time > std::chrono::milliseconds(250)) {
++        return false;
++    }
++    const auto place = [&](const std::array<f32, 12>& m, Point& p) {
++        const auto& c = g_camera.m;
++        const std::array<f32, 3> d{m[3] - g_camera.pos[0], m[7] - g_camera.pos[1],
++                                   m[11] - g_camera.pos[2]};
++        p.distance = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
++        p.local = ToListener(c, d);
++        p.time = Clock::now();
++    };
++    // 1) The transform the sound follows: sound+0x168 -> 3x4 world matrix. Found on every
++    //    listener-2-only sound sampled in game (blacksmith, impacts, ...).
++    if (const u64 follow = mem.Read64(sound + 0x168);
++        follow >= 0x2000000000 && follow < 0x2200000000 &&
++        mem.IsValidVirtualAddressRange(follow, 48)) {
++        std::array<f32, 12> m{};
++        for (u32 i = 0; i < 12; ++i) {
++            m[i] = ReadF32(mem, follow + 4 * i);
++        }
++        if (IsRigid(m)) {
++            place(m, out);
++            g_stats.follow_dist_sum += out.distance;
++            ++g_stats.follow_seen;
++            // Farther than this it is an area/zone anchor rather than the sound's own emitter;
++            // let the panner/emitter links below position it instead.
++            if (out.distance < 100.0f) {
++                ++g_stats.followed;
++                return true;
++            }
++            ++g_stats.follow_far;
++        }
++    }
++    // 2) Panner -> emitter links.
++    const u64 panner = mem.Read64(sound + 0x148);
++    if (panner == 0 || !mem.IsValidVirtualAddressRange(panner + 0x1c0, 0x40)) {
++        return false;
++    }
++    bool have = false;
++    for (u64 slot = 0x1c0; slot <= 0x1f8; slot += 8) {
++        const u64 obj = mem.Read64(panner + slot);
++        if (obj < 0x2000000000 || obj >= 0x2200000000 || !mem.IsValidVirtualAddressRange(obj, 0x1c0)) {
++            continue;
++        }
++        for (const u64 link : {0xd0ull, 0x1b0ull, 0x1b8ull, 0x168ull}) {
++            const u64 em = mem.Read64(obj + link);
++            if (em < 0x2000000000 || em >= 0x2200000000 ||
++                !mem.IsValidVirtualAddressRange(em + 0x20, 48)) {
++                continue;
++            }
++            std::array<f32, 12> m{};
++            for (u32 i = 0; i < 12; ++i) {
++                m[i] = ReadF32(mem, em + 0x20 + 4 * i);
++            }
++            if (!IsRigid(m)) {
++                continue;
++            }
++            const auto& c = g_camera.m;
++            const std::array<f32, 3> d{m[3] - g_camera.pos[0], m[7] - g_camera.pos[1],
++                                       m[11] - g_camera.pos[2]};
++            const f32 dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
++            if (dist > 3000.0f || (have && dist >= out.distance)) {
++                continue;
++            }
++            out.local = ToListener(c, d);
++            out.distance = dist;
++            out.time = Clock::now();
++            have = true;
++        }
++    }
++    return have;
++}
++
++void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
++    // Emulate the replaced instruction: sub sp, sp, #imm
++    ctx.sp -= L.sound_prologue_sp;
++
++    auto& mem = system.ApplicationMemory();
++    const u64 sound = ctx.r[0];
++    if (sound == 0) {
++        return;
++    }
++    {
++        std::scoped_lock lk{g_points_mutex};
++        ++g_stats.sounds;
++        MaybeLogStats();
++    }
++    const u64 s3d = mem.Read64(sound + L.sound_3d);
++    if (s3d == 0) {
++        return; // not a 3D sound
++    }
++    {
++        std::scoped_lock lk{g_points_mutex};
++        ++g_stats.with_3d;
++    }
++    const u64 list = mem.Read64(s3d + L.sound3d_entries);
++    u32 count = list ? mem.Read32(list) : 0;
++    const u64 entries = list ? mem.Read64(list + 8) : 0;
++    if (count > 16 || entries == 0) {
++        count = 0; // no usable contributor entries: rely on the fallback below
++    }
++    if (count != 0) {
++        std::scoped_lock lk{g_points_mutex};
++        ++g_stats.with_entries;
++    }
++
++    Point best{};
++    bool have = false;
++    u64 best_entry = 0;
++    Point diag_point{};
++    {
++        const auto now = Clock::now();
++        std::scoped_lock lk{g_points_mutex};
++        for (u32 i = 0; i < count; ++i) {
++            const u64 e = mem.Read64(entries + 8ull * i);
++            if (e == 0 || (mem.Read8(e) & 1) == 0) {
++                continue; // inactive contributor
++            }
++            const auto it = g_points.find(e);
++            if (it == g_points.end() || now - it->second.time > std::chrono::milliseconds(250)) {
++                continue;
++            }
++            const Point& ep = it->second;
++            if (!have || ep.distance < best.distance) {
++                const Point keep = best;
++                best = ep;
++                best_entry = e;
++                // carry over points already merged from other entries
++                for (u32 k = 0; have && k < keep.n; ++k) {
++                    AddPoint(best, keep.pts[k], keep.pts_dist[k]);
++                }
++                have = true;
++            } else {
++                for (u32 k = 0; k < ep.n; ++k) {
++                    AddPoint(best, ep.pts[k], ep.pts_dist[k]);
++                }
++            }
++            diag_point = ep;
++        }
++    }
++    if (!have) {
++        std::scoped_lock lk{g_points_mutex};
++        if (!FallbackPosition(mem, sound, best)) {
++            if (Clock::now() - g_camera.time < std::chrono::milliseconds(250) &&
++                (++g_stats.misses & 31) == 0 && g_miss_paths.size() < 4096) {
++                ProbeUnpositioned(mem, sound, entries, count);
++            }
++            return;
++        }
++        ++g_stats.fallback;
++        have = true;
++    }
++    {
++        std::scoped_lock lk{g_points_mutex};
++        ++g_stats.with_point;
++        // Sample ~1 in 64 positioned sounds for the path search (it reads a lot of memory).
++        if (diag_point.emitter_matrix != 0 && (g_stats.with_point & 63) == 0 &&
++            g_paths.size() < 2048) {
++            FindEmitterPath(mem, sound, diag_point);
++        }
++        const auto now = Clock::now();
++        if (now - g_paths_logged > std::chrono::seconds(10) && !g_paths.empty()) {
++            g_paths_logged = now;
++            std::vector<std::pair<u32, std::string>> top;
++            for (const auto& [path, n] : g_paths) {
++                top.emplace_back(n, path);
++            }
++            std::sort(top.rbegin(), top.rend());
++            for (size_t i = 0; i < top.size() && i < 16; ++i) {
++                LOG_INFO(Kernel_SVC, "TotK spatial path x{}: {}", top[i].first, top[i].second);
++            }
++        }
++    }
++
++    // Voices of this sound: holder -> sound voice -> intrusive list of channel objects.
++    const u64 holder_ref = mem.Read64(sound + L.sound_holder);
++    const u64 holder = holder_ref ? mem.Read64(holder_ref + 8) : 0;
++    const u64 svoice = holder ? mem.Read64(holder + L.holder_voice) : 0;
++    if (svoice == 0) {
++        return;
++    }
++    {
++        std::scoped_lock lk{g_points_mutex};
++        ++g_stats.with_voice;
++    }
++    const u32 channels = mem.Read32(svoice + L.voice_list_count);
++    const s32 delta = static_cast<s32>(mem.Read32(svoice + L.voice_list_delta));
++    u64 node = mem.Read64(svoice + L.voice_list_head);
++
++    // One placement for every voice of this sound. Multi-point sounds get one object per point,
++    // power split by inverse distance (nearer points louder), sum of squared weights = 1.
++    AudioCore::Spatial::Placement placement{
++        .position = best.local,
++        .volume = 1.0f, // renderer supplies the game's gain
++        .priority = 1.0f / (1.0f + best.distance),
++    };
++    // Angular width from TotK's own bins: entry+1 = bin count (power of two), entry+0x28 = mask
++    // of occupied bins. Narrow sounds stay pure objects; wide ones keep part of TotK's 5.1 pan.
++    if (best_entry != 0) {
++        const u32 bins = mem.Read8(best_entry + 1);
++        if (bins != 0 && bins <= 64 && (bins & (bins - 1)) == 0) {
++            const u64 mask = mem.Read64(best_entry + 0x28);
++            const f32 width = static_cast<f32>(std::popcount(mask)) / static_cast<f32>(bins);
++            const f32 t = std::clamp((width - 0.125f) / (0.5f - 0.125f), 0.0f, 1.0f);
++            placement.object_share = 1.0f - 0.4f * t;
++            placement.bed_share =
++                std::sqrt(std::max(0.0f, 1.0f - placement.object_share * placement.object_share));
++            if (t > 0.0f) {
++                std::scoped_lock lk{g_points_mutex};
++                ++g_stats.wide;
++            }
++        }
++    }
++    // Rear spread: as the sound moves behind the listener, shift part of its energy to TotK's
++    // own 5.1 pan (vanilla's smoother rear rendering on headphones). EDEN_SPATIAL_REAR_SPREAD
++    // in 0..1 scales it; 0 keeps rear sounds as pure objects.
++    {
++        static const f32 rear_spread = [] {
++            const char* v = std::getenv("EDEN_SPATIAL_REAR_SPREAD");
++            return v ? std::clamp(static_cast<f32>(std::atof(v)), 0.0f, 1.0f) : 0.0f;
++        }();
++        const auto& q = best.local;
++        const f32 len = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
++        const f32 rear = len > 1e-3f ? std::clamp(q[2] / len, 0.0f, 1.0f) : 0.0f;
++        const f32 rear_share = 1.0f - 0.4f * rear * rear_spread;
++        if (rear_share < placement.object_share) {
++            placement.object_share = rear_share;
++            placement.bed_share = std::sqrt(
++                std::max(0.0f, 1.0f - placement.object_share * placement.object_share));
++        }
++    }
++    if (best.n > 1) {
++        f32 norm{0.0f};
++        for (u32 k = 0; k < best.n; ++k) {
++            const f32 w = 1.0f / std::max(best.pts_dist[k], 1.0f);
++            placement.points[k] = best.pts[k];
++            placement.weights[k] = w;
++            norm += w * w;
++        }
++        norm = std::sqrt(norm);
++        for (u32 k = 0; k < best.n; ++k) {
++            placement.weights[k] /= norm;
++        }
++        placement.count = best.n;
++        {
++            std::scoped_lock lk{g_points_mutex};
++            ++g_stats.multipoint;
++        }
++    }
++    auto& bus = AudioCore::Spatial::ObjectBus::Get();
++    for (u32 c = 0; c < channels && c < 8 && node != 0; ++c) {
++        const u64 chobj = node - static_cast<s64>(delta);
++        const u64 vinfo = mem.Read64(chobj + L.channel_voicetype);
++        if (vinfo != 0) {
++            const u32 node_id = mem.Read32(vinfo + L.voiceinfo_node_id);
++            u32 serial;
++            {
++                std::scoped_lock lk{g_points_mutex};
++                auto& owner = g_owner[node_id];
++                auto& s = g_serials[node_id];
++                if (owner != sound) {
++                    owner = sound;
++                    ++s;
++                }
++                serial = s;
++            }
++            {
++                std::scoped_lock lk{g_points_mutex};
++                ++g_stats.voices;
++            }
++            auto voice_placement = placement;
++            voice_placement.serial = serial;
++            bus.SetPlacement(node_id, voice_placement);
++        }
++        node = mem.Read64(node + 8);
++    }
++}
++
++} // namespace
++
++void CallTotkSpatial(Core::System& system, u32 imm) {
++    const Layout* layout = LayoutFor(imm);
++    auto& kernel = system.Kernel();
++    auto& process = GetCurrentProcess(kernel);
++    auto* arm = process.GetArmInterface(kernel.CurrentPhysicalCoreIndex());
++    ThreadContext ctx{};
++    arm->GetContext(ctx);
++    if (layout == nullptr) {
++        LOG_ERROR(Kernel_SVC, "TotK spatial: svc {:#x} has no layout for this game version", imm);
++        return;
++    }
++    switch (imm) {
++    case 0xE0:
++    case 0xE2:
++        HookPoint(system, *layout, ctx);
++        break;
++    case 0xE1:
++    case 0xE3:
++        HookSound(system, *layout, ctx);
++        break;
++    case 0xE4:
++        HookListener2(system, Totk100Listener2, ctx);
++        break;
++    }
++    arm->SetContext(ctx);
++}
++
++} // namespace Kernel::Svc
+diff --git a/src/core/hle/kernel/svc/svc_totk_spatial.h b/src/core/hle/kernel/svc/svc_totk_spatial.h
+new file mode 100644
+index 0000000..1819f40
+--- /dev/null
++++ b/src/core/hle/kernel/svc/svc_totk_spatial.h
+@@ -0,0 +1,28 @@
++// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#pragma once
++
++#include "common/common_types.h"
++
++namespace Core {
++class System;
++}
++
++namespace Kernel::Svc {
++
++/// SVC numbers used by the TotK spatial-audio hooks. Horizon does not use these; the
++/// version-specific .pchtxt mod patches `svc #N` over one instruction at each hook site.
++/// 0xE0/0xE2 capture camera-listener emitter points (1.0.0/1.1.0), 0xE1/0xE3 tag a sound's
++/// voices, 0xE4/0xE5 capture listener-2 (player) emitter points.
++constexpr u32 TotkSpatialSvcFirst = 0xE0;
++constexpr u32 TotkSpatialSvcLast = 0xE5;
++
++constexpr bool IsTotkSpatialSvc(u32 imm) {
++    return imm >= TotkSpatialSvcFirst && imm <= TotkSpatialSvcLast;
++}
++
++/// Runs the hook for `imm`, including the instruction its `svc` replaced.
++void CallTotkSpatial(Core::System& system, u32 imm);
++
++} // namespace Kernel::Svc
 diff --git a/src/qt_common/config/uisettings.cpp b/src/qt_common/config/uisettings.cpp
 index 40f12b5..3da4c49 100644
 --- a/src/qt_common/config/uisettings.cpp
