@@ -28,6 +28,8 @@ Non-positional weather, sky, cavern, and elevated canopy layers (which Switch's 
 | **Skydiving, Launch & Storm Wind** | Glide: `(-65°, +42°)` / `(+65°, +42°)`<br>Dive/Snow/Global: `±50–65°, +45–55°`<br>Strong/Tower: `(0°, +50°)` | `Wind_Glide_*`, `wind_high_*`, `wind_low_*`, `Pl_CannonJump_Wind*`, `Env_SuperHeavySnow*`, `Env_Wind_Global*`, `Env_FieldWind_Strong*` | 1–2 | Clean overhead rush while diving from Skyview Towers or flying through storms |
 | **Depths Gloom Floor** | `(-80°, -15°)`, `(+80°, -15°)` | `Env_Miasma_Area_ms` | 2 | Steady low-ground gloom aura (eliminates 8-probe swirling and drop-in pops) |
 | **Biome Wind & Non-3D Forest Insects** | Wind: `(-90°, +25°)`, `(+90°, +25°)`<br>Insects: `(0°, +38°)` | `Env_FieldWind_Normal/Cold/Minus`, `Env_Miasma_OpeningField`, non-3D `Env_ForestInsect*` | 1–2 | Wide open elevated ambience |
+| **Teleport, Tower Blast-Off & Lightroot Pillars** | `(-45°, +60°)`, `(+45°, +60°)` | `Event_Demo_MapWarp*`, `MapWarp_Horse*`, `DmF_SY_Cannon_C15–C18*`, `Dm_CheckPoint_LightFall/Pillar/Shine*`, `Dm_ZonauShrineEntrance_Open` | 1–2 | Overhead warp beams, Skyview Tower ignition/launch/shoot, and Lightroot pillars |
+| **Skydive & Chasm Multi-Stem Orchestra** | Piano L/R: `±40°/+35°`, `±110°/+30°`, `±75°/+50°`, `±145°/+25°`<br>Flutes: `±40°/+52°`, Sax: `±30°/+30°`<br>Harp/Strings: `±75°/+25°`, Blowing: `±55°/+48°` | `BGM_SkyDive_*`, `BGM_DeepHoleDive_*` | 1–4 | True multi-stem Dolby Atmos mix placing TotK's separate live piano, flute, sax, string, and brass stems in 3D sky/chasm space |
 
 ## 4. Kept Strictly on the Ear-Level Bed (Not Lifted Overhead)
 - **Music / BGM** (`Mix 1`, `BGM_*`)

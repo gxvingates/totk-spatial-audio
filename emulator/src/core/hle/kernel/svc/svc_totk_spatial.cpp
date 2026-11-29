@@ -301,6 +301,53 @@ DomeSpec ClassifyDome(std::string_view name, bool has_3d) {
     if (!has_3d && name.starts_with("Env_ForestInsect")) {
         return mono_dome(0.0f, 38.0f);
     }
+    // 8) Teleporting, Skyview Tower blast-off & Lightroot/Shrine pillars (overhead Atmos lift!)
+    if (name.starts_with("Event_Demo_MapWarp") || name.starts_with("MapWarp_Horse") ||
+        name.starts_with("Dm_CheckPoint_LightFall") ||
+        name.starts_with("Dm_CheckPoint_LightPillar") ||
+        name.starts_with("Dm_CheckPoint_Shine") || name == "Dm_ZonauShrineEntrance_Open") {
+        return stereo_dome(45.0f, 60.0f);
+    }
+    if (name.starts_with("DmF_SY_Cannon_C15_") || name.starts_with("DmF_SY_Cannon_C16_") ||
+        name.starts_with("DmF_SY_Cannon_C17_") || name.starts_with("DmF_SY_Cannon_C18_")) {
+        return stereo_dome(45.0f, 60.0f);
+    }
+    // 9) Skydive & Chasm Dive interactive multi-stem Atmos orchestra!
+    // TotK splits these scores into separate real instrument stems (Left/Right piano, flutes,
+    // sax, harp/cello, violas, blowing brass) — placing each stem in 3D space creates a true
+    // multi-stem Dolby Atmos sky/chasm mix.
+    if (name.starts_with("BGM_SkyDive_") || name.starts_with("BGM_DeepHoleDive_")) {
+        if (name.contains("_Pf_") && (name.contains("_L") || name.ends_with("IntroL"))) {
+            return DomeSpec{1,
+                            4,
+                            {DomeDir(-40.0f, 35.0f), DomeDir(-110.0f, 30.0f),
+                             DomeDir(-75.0f, 50.0f), DomeDir(-145.0f, 25.0f)}};
+        }
+        if (name.contains("_Pf_") && (name.contains("_R") || name.ends_with("IntroR"))) {
+            return DomeSpec{1,
+                            4,
+                            {DomeDir(+40.0f, 35.0f), DomeDir(+110.0f, 30.0f),
+                             DomeDir(+75.0f, 50.0f), DomeDir(+145.0f, 25.0f)}};
+        }
+        if (name.contains("_Fl_")) {
+            return stereo_dome(40.0f, 52.0f);
+        }
+        if (name.contains("_Sax_")) {
+            return stereo_dome(30.0f, 30.0f);
+        }
+        if (name.contains("_Blowing_0")) {
+            return mono_dome(-55.0f, 48.0f);
+        }
+        if (name.contains("_Blowing_1")) {
+            return mono_dome(+55.0f, 48.0f);
+        }
+        if (name.contains("_HarpAndVc_") || name.contains("_Vla_") ||
+            name.contains("_Vn_BendDown") || name.contains("_Pizz")) {
+            return stereo_dome(75.0f, 25.0f);
+        }
+        // LandingSoon / Outro stems
+        return stereo_dome(50.0f, 35.0f);
+    }
     return {};
 }
 
