@@ -264,7 +264,9 @@ void ObjectBus::Write(u32 voice_id, std::span<const s32> mix_samples) {
         if (const auto vp = vanilla_pans.find(voice_id); vp != vanilla_pans.end()) {
             placement.vanilla_spread = vp->second.spread;
             placement.vanilla_shape = vp->second.shape;
-            boost = vp->second.coherence_boost;
+            // Dome objects (canopy != 0) render as clean dynamic objects without bed-spread
+            // attenuation, so skip coherence_boost to prevent overdriving loud ambiences.
+            boost = placement.canopy != 0 ? 1.0f : vp->second.coherence_boost;
         }
         placement.volume = (g != gains.end() ? g->second : 1.0f) * placement.object_share * boost;
     }
@@ -378,12 +380,14 @@ void ObjectBus::EndFrame(u32 session_id, u32 sample_count) {
                 }
                 const PanStats stL = AnalysePan(vL, 6);
                 const PanStats stR = AnalysePan(vR, 6);
+                const f32 bL = e0.placement.canopy != 0 ? 1.0f : stL.coherence_boost;
+                const f32 bR = e1->placement.canopy != 0 ? 1.0f : stR.coherence_boost;
                 e0.placement.volume =
-                    stL.l2 * chain_gain * stL.coherence_boost * e0.placement.object_share;
+                    stL.l2 * chain_gain * bL * e0.placement.object_share;
                 e0.placement.vanilla_spread = stL.spread;
                 e0.placement.vanilla_shape = stL.shape;
                 e1->placement.volume =
-                    stR.l2 * chain_gain * stR.coherence_boost * e1->placement.object_share;
+                    stR.l2 * chain_gain * bR * e1->placement.object_share;
                 e1->placement.vanilla_spread = stR.spread;
                 e1->placement.vanilla_shape = stR.shape;
             }

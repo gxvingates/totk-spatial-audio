@@ -257,9 +257,9 @@ DomeSpec ClassifyDome(std::string_view name, bool has_3d) {
     if (!has_3d && name.starts_with("Env_Rain_")) {
         return stereo_dome(55.0f, 55.0f);
     }
-    // 3) Distant thunder, Ascend whoosh, non-3D Supercell storm
+    // 3) Distant thunder, Ascend whoosh, non-3D Supercell storm & non-3D ThunderFall
     if (name.starts_with("Env_FarawayThunder") || name.starts_with("Env_BrownNoise_Ascending") ||
-        (!has_3d && name.starts_with("Supercell_"))) {
+        (!has_3d && (name.starts_with("Supercell_") || name.starts_with("ThunderFall")))) {
         return stereo_dome(55.0f, 60.0f);
     }
     // 4) Forest tree canopies: Far (2ch) wide overhead sides + Near (1ch) directly overhead
@@ -287,7 +287,13 @@ DomeSpec ClassifyDome(std::string_view name, bool has_3d) {
         name == "SkyObj_AncientMemoryIsland_FallWind") {
         return mono_dome(0.0f, 50.0f);
     }
-    // 6) Steady biome winds & Depths miasma wash: wide open elevated sides
+    // 6) Steady biome winds & Depths gloom area washes
+    // Env_Miasma_Area_ms uses shifting 8-entry terrain probes across the Depths floor (which
+    // swirled and popped on probe misses); placing it steadily wide & low (-15 deg) keeps gloom
+    // grounded below you with zero swirling or popping.
+    if (name.starts_with("Env_Miasma_Area_ms")) {
+        return stereo_dome(80.0f, -15.0f);
+    }
     if (name.starts_with("Env_FieldWind_") || name.starts_with("Env_Miasma_OpeningField")) {
         return stereo_dome(90.0f, 25.0f);
     }

@@ -510,10 +510,10 @@ index 184d4e5..0c29131 100644
          Settings::AudioEngine::Null,
 diff --git a/src/audio_core/sink/spatial_sink.cpp b/src/audio_core/sink/spatial_sink.cpp
 new file mode 100644
-index 0000000..c9ca318
+index 0000000..19e1a85
 --- /dev/null
 +++ b/src/audio_core/sink/spatial_sink.cpp
-@@ -0,0 +1,1455 @@
+@@ -0,0 +1,1459 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -1528,6 +1528,10 @@ index 0000000..c9ca318
 +                    const f32 rear = len > 1e-3f ? p.position[2] / len : 0.0f;
 +                    rear_eq[p.key].Process(out, frames, rear, rear_eq_db);
 +                }
++                // Soft safety clamp so boosted dynamic objects never clip inside Dolby's renderer.
++                for (u32 n = 0; n < frames; ++n) {
++                    out[n] = std::clamp(out[n], -1.0f, 1.0f);
++                }
 +            }
 +        }
 +
@@ -2031,10 +2035,10 @@ index 0000000..c9725b5
 +} // namespace AudioCore::Sink
 diff --git a/src/audio_core/spatial/object_bus.cpp b/src/audio_core/spatial/object_bus.cpp
 new file mode 100644
-index 0000000..d11c4db
+index 0000000..951a123
 --- /dev/null
 +++ b/src/audio_core/spatial/object_bus.cpp
-@@ -0,0 +1,561 @@
+@@ -0,0 +1,565 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -2301,7 +2305,9 @@ index 0000000..d11c4db
 +        if (const auto vp = vanilla_pans.find(voice_id); vp != vanilla_pans.end()) {
 +            placement.vanilla_spread = vp->second.spread;
 +            placement.vanilla_shape = vp->second.shape;
-+            boost = vp->second.coherence_boost;
++            // Dome objects (canopy != 0) render as clean dynamic objects without bed-spread
++            // attenuation, so skip coherence_boost to prevent overdriving loud ambiences.
++            boost = placement.canopy != 0 ? 1.0f : vp->second.coherence_boost;
 +        }
 +        placement.volume = (g != gains.end() ? g->second : 1.0f) * placement.object_share * boost;
 +    }
@@ -2415,12 +2421,14 @@ index 0000000..d11c4db
 +                }
 +                const PanStats stL = AnalysePan(vL, 6);
 +                const PanStats stR = AnalysePan(vR, 6);
++                const f32 bL = e0.placement.canopy != 0 ? 1.0f : stL.coherence_boost;
++                const f32 bR = e1->placement.canopy != 0 ? 1.0f : stR.coherence_boost;
 +                e0.placement.volume =
-+                    stL.l2 * chain_gain * stL.coherence_boost * e0.placement.object_share;
++                    stL.l2 * chain_gain * bL * e0.placement.object_share;
 +                e0.placement.vanilla_spread = stL.spread;
 +                e0.placement.vanilla_shape = stL.shape;
 +                e1->placement.volume =
-+                    stR.l2 * chain_gain * stR.coherence_boost * e1->placement.object_share;
++                    stR.l2 * chain_gain * bR * e1->placement.object_share;
 +                e1->placement.vanilla_spread = stR.spread;
 +                e1->placement.vanilla_shape = stR.shape;
 +            }
@@ -2999,10 +3007,10 @@ index c7141fd..9460d7e 100644
      std::array<uint64_t, 8> args;
 diff --git a/src/core/hle/kernel/svc/svc_totk_spatial.cpp b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
 new file mode 100644
-index 0000000..22d7af3
+index 0000000..414f63f
 --- /dev/null
 +++ b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
-@@ -0,0 +1,1500 @@
+@@ -0,0 +1,1506 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -3262,9 +3270,9 @@ index 0000000..22d7af3
 +    if (!has_3d && name.starts_with("Env_Rain_")) {
 +        return stereo_dome(55.0f, 55.0f);
 +    }
-+    // 3) Distant thunder, Ascend whoosh, non-3D Supercell storm
++    // 3) Distant thunder, Ascend whoosh, non-3D Supercell storm & non-3D ThunderFall
 +    if (name.starts_with("Env_FarawayThunder") || name.starts_with("Env_BrownNoise_Ascending") ||
-+        (!has_3d && name.starts_with("Supercell_"))) {
++        (!has_3d && (name.starts_with("Supercell_") || name.starts_with("ThunderFall")))) {
 +        return stereo_dome(55.0f, 60.0f);
 +    }
 +    // 4) Forest tree canopies: Far (2ch) wide overhead sides + Near (1ch) directly overhead
@@ -3292,7 +3300,13 @@ index 0000000..22d7af3
 +        name == "SkyObj_AncientMemoryIsland_FallWind") {
 +        return mono_dome(0.0f, 50.0f);
 +    }
-+    // 6) Steady biome winds & Depths miasma wash: wide open elevated sides
++    // 6) Steady biome winds & Depths gloom area washes
++    // Env_Miasma_Area_ms uses shifting 8-entry terrain probes across the Depths floor (which
++    // swirled and popped on probe misses); placing it steadily wide & low (-15 deg) keeps gloom
++    // grounded below you with zero swirling or popping.
++    if (name.starts_with("Env_Miasma_Area_ms")) {
++        return stereo_dome(80.0f, -15.0f);
++    }
 +    if (name.starts_with("Env_FieldWind_") || name.starts_with("Env_Miasma_OpeningField")) {
 +        return stereo_dome(90.0f, 25.0f);
 +    }

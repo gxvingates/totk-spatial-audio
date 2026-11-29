@@ -23,9 +23,10 @@ Non-positional weather, sky, cavern, and elevated canopy layers (which Switch's 
 |---|---|---|---|---|
 | **Rain Sky Dome** | Near: `(-50°, +50°)`, `(+50°, +50°)`<br>Far: `(-130°, +45°)`, `(+130°, +45°)` | `Env_Rain_Near*`, `Env_Rain_Far*`, non-3D `Env_Rain_Cave*` | 2 + 2 | 4 independent studio rain channels forming a natural 360° overhead dome; follows TotK's real-time roof/cave occlusion & LPF |
 | **Depths & Dungeon Cavern Dome** | `(-45°, +35°)`, `(+45°, +35°)`, `(-135°, +35°)`, `(+135°, +35°)` | `BaseNoise_UnderGrond_4ch` (4ch), `Env_BaseNoise_Dungeon_Front/Rear_L/R` | 4 | Turns the Depths' 4-channel subterranean bed and dungeon ambience into a 4-corner elevated Atmos cavern dome |
-| **Distant Thunder, Supercell & Ascend** | `(-55°, +60°)`, `(+55°, +60°)` | `Env_FarawayThunder*`, `Env_BrownNoise_Ascending*`, non-3D `Supercell_*` | 2 | Overhead thunder rolls & Ascend stone whoosh |
+| **Distant Thunder, Supercell & Ascend** | `(-55°, +60°)`, `(+55°, +60°)` | `Env_FarawayThunder*`, `Env_BrownNoise_Ascending*`, non-3D `Supercell_*` / `ThunderFall*` | 2 | Overhead thunder rolls & Ascend stone whoosh |
 | **Tree Canopy** | Far: `(-75°, +42°)`, `(+75°, +42°)`<br>Near: `(0°, +55°)` | `Env_ForestShake_Far*`, `Env_ForestShake_Near*` | 2 + 1 | Rustling treetops overhead without swirling |
 | **Skydiving, Launch & Storm Wind** | Glide: `(-65°, +42°)` / `(+65°, +42°)`<br>Dive/Snow/Global: `±50–65°, +45–55°`<br>Strong/Tower: `(0°, +50°)` | `Wind_Glide_*`, `wind_high_*`, `wind_low_*`, `Pl_CannonJump_Wind*`, `Env_SuperHeavySnow*`, `Env_Wind_Global*`, `Env_FieldWind_Strong*` | 1–2 | Clean overhead rush while diving from Skyview Towers or flying through storms |
+| **Depths Gloom Floor** | `(-80°, -15°)`, `(+80°, -15°)` | `Env_Miasma_Area_ms` | 2 | Steady low-ground gloom aura (eliminates 8-probe swirling and drop-in pops) |
 | **Biome Wind & Non-3D Forest Insects** | Wind: `(-90°, +25°)`, `(+90°, +25°)`<br>Insects: `(0°, +38°)` | `Env_FieldWind_Normal/Cold/Minus`, `Env_Miasma_OpeningField`, non-3D `Env_ForestInsect*` | 1–2 | Wide open elevated ambience |
 
 ## 4. Kept Strictly on the Ear-Level Bed (Not Lifted Overhead)

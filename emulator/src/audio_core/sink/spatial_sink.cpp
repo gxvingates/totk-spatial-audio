@@ -1012,6 +1012,10 @@ private:
                     const f32 rear = len > 1e-3f ? p.position[2] / len : 0.0f;
                     rear_eq[p.key].Process(out, frames, rear, rear_eq_db);
                 }
+                // Soft safety clamp so boosted dynamic objects never clip inside Dolby's renderer.
+                for (u32 n = 0; n < frames; ++n) {
+                    out[n] = std::clamp(out[n], -1.0f, 1.0f);
+                }
             }
         }
 
