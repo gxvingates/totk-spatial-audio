@@ -32,6 +32,8 @@ struct ObjectBlock {
     bool diffuse{false};
     /// One of several emitter points of the same sound (key bits 60-61 = point slot).
     bool multipoint{false};
+    /// One half (L or R) of a decoded 3D stereo pair (naturally decorrelated, no all-pass).
+    bool stereo{false};
     /// How spread out TotK's own panner plays this sound (0 = a point, 1 = all around), measured
     /// from the game's 5.1 mix volumes, and that 5.1 power shape (FL FR FC SL SR, sum 1).
     f32 spread{0.0f};

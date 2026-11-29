@@ -394,10 +394,10 @@ index 184d4e5..0c29131 100644
          Settings::AudioEngine::Null,
 diff --git a/src/audio_core/sink/spatial_sink.cpp b/src/audio_core/sink/spatial_sink.cpp
 new file mode 100644
-index 0000000..2f8f555
+index 0000000..6002901
 --- /dev/null
 +++ b/src/audio_core/sink/spatial_sink.cpp
-@@ -0,0 +1,1295 @@
+@@ -0,0 +1,1339 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -548,52 +548,43 @@ index 0000000..2f8f555
 +    return {std::sin(az) * std::cos(el), std::sin(el), -std::cos(az) * std::cos(el)};
 +}
 +
-+/// Decorrelator for extra copies of a multi-point sound: a cascade of three Schroeder all-pass
-+/// filters with copy-specific delays. Identical audio from several directions comb-filters at
-+/// the ears; decorrelated copies keep each source's spectrum but stop interfering.
++/// Decorrelator for extra copies (1..3) of a multi-point sound (e.g. twin waterfalls sharing one
++/// mono voice). Uses a flat, non-recursive pure delay (11 / 19 / 29 ms at 48 kHz) rather than a
++/// feedback all-pass filter: 100% flat frequency response (zero metallic/compressed-air coloration)
++/// while breaking cross-head comb-filter phasing when two identical sources pan behind the listener.
 +class Decorrelator {
 +public:
-+    Decorrelator(const std::array<u32, 3>& d, f32 gain) : gain{gain} {
-+        for (u32 i = 0; i < 3; ++i) {
-+            stages[i].buf.assign(std::max<u32>(d[i], 1), 0.0f);
-+        }
-+        active = this->gain > 0.0f;
++    Decorrelator(const std::array<u32, 3>& d, f32 gain) : active{gain > 0.0f} {
++        buf.assign(std::max<u32>(d[0], 1), 0.0f);
 +    }
-+    explicit Decorrelator(u32 copy, f32 gain) : gain{gain} {
-+        // Short, mutually prime delays (~0.5-3 ms at 48 kHz) for discrete multi-point object
-+        // copies so identical audio from distinct directions stops comb-filtering.
-+        static constexpr std::array<std::array<u32, 3>, 4> delays{{
-+            {0, 0, 0}, {23, 61, 131}, {29, 71, 109}, {37, 53, 97}}};
-+        for (u32 i = 0; i < 3; ++i) {
-+            stages[i].buf.assign(std::max<u32>(delays[copy & 3][i], 1), 0.0f);
++    explicit Decorrelator(u32 copy, f32 gain) : active{(copy & 3) != 0 && gain > 0.0f} {
++        // 0 ms, 11 ms, 19 ms, 29 ms at 48 kHz: long enough to decorrelate broadband water/wind
++        // across critical bands (no rear comb-filtering) without audible slap-back echo.
++        static constexpr std::array<u32, 4> delays{0, 528, 912, 1392};
++        const u32 d = delays[copy & 3];
++        if (d > 0) {
++            buf.assign(d, 0.0f);
++        } else {
++            active = false;
 +        }
-+        active = (copy & 3) != 0 && this->gain > 0.0f;
 +    }
 +
 +    void Process(f32* data, u32 frames) {
-+        if (!active) {
++        if (!active || buf.empty()) {
 +            return;
 +        }
-+        for (auto& st : stages) {
-+            const std::size_t d = st.buf.size();
-+            for (u32 n = 0; n < frames; ++n) {
-+                const f32 delayed = st.buf[st.pos];
-+                const f32 in = data[n];
-+                const f32 out = -gain * in + delayed;
-+                st.buf[st.pos] = in + gain * out;
-+                st.pos = st.pos + 1 == d ? 0 : st.pos + 1;
-+                data[n] = out;
-+            }
++        const std::size_t d = buf.size();
++        for (u32 n = 0; n < frames; ++n) {
++            const f32 out = buf[pos];
++            buf[pos] = data[n];
++            pos = pos + 1 == d ? 0 : pos + 1;
++            data[n] = out;
 +        }
 +    }
 +
 +private:
-+    f32 gain;
-+    struct Stage {
-+        std::vector<f32> buf;
-+        std::size_t pos{};
-+    };
-+    std::array<Stage, 3> stages;
++    std::vector<f32> buf;
++    std::size_t pos{};
 +    bool active{false};
 +};
 +
@@ -673,13 +664,19 @@ index 0000000..2f8f555
 +        if (const char* h = std::getenv("EDEN_SPATIAL_HEIGHT")) {
 +            height_scale = std::clamp(static_cast<f32>(std::atof(h)), 0.0f, 20.0f);
 +        }
-+        //   EDEN_SPATIAL_RENDER=bed|objects  bed: pan true positions into the 7.1.4 channel bed
-+        //                                    (best on headphones); objects: dynamic objects
++        //   EDEN_SPATIAL_RENDER=hybrid|bed|objects  hybrid (default): point sources & localized
++        //                                           stereo as dynamic objects, multi-point & wide
++        //                                           sounds in the 7.1.4 bed.
++        hybrid_mode = true;
 +        if (const char* m = std::getenv("EDEN_SPATIAL_RENDER")) {
 +            bed_mode = std::string_view{m} == "bed";
 +            hybrid_mode = std::string_view{m} == "hybrid";
++            if (!bed_mode && !hybrid_mode && std::string_view{m} != "objects") {
++                hybrid_mode = true;
++            }
 +        }
-+        mode = bed_mode ? Mode::Bed : hybrid_mode ? Mode::Hybrid : Mode::Objects;
++        active_mode = bed_mode ? Mode::Bed : hybrid_mode ? Mode::Hybrid : Mode::Objects;
++        mode = active_mode;
 +        if (owns_objects) {
 +            tts_thread = std::jthread([this] { SynthesizeAnnouncements(); });
 +        }
@@ -737,11 +734,19 @@ index 0000000..2f8f555
 +        if (const char* n = std::getenv("EDEN_SPATIAL_NEAR")) {
 +            near_radius = std::clamp(static_cast<f32>(std::atof(n)), 0.0f, 5.0f);
 +        }
++        //   EDEN_SPATIAL_SURROUND_BACK=p  0..0.5, power fraction of the 5.1 bed's +-110 deg
++        //                                 surround channels (SL/SR) placed onto 7.1 BackLeft/
++        //                                 BackRight (+-150 deg), constant-power with Side (+-90).
++        //                                 0.30 matches ITU 5.1 +-110 deg geometry cleanly without
++        //                                 bleeding stereo music or dialogue into the rears.
++        if (const char* sb = std::getenv("EDEN_SPATIAL_SURROUND_BACK")) {
++            surround_back = std::clamp(static_cast<f32>(std::atof(sb)), 0.0f, 0.5f);
++        }
 +        if (owns_objects) {
 +            LOG_INFO(Audio_Sink,
 +                     "Spatial: height crossover {:.0f} deg, decorrelation {:.2f}, rear width "
-+                     "{:.2f}, near radius {:.2f} m",
-+                     height_crossover, decorrelation, rear_width, near_radius);
++                     "{:.2f}, near radius {:.2f} m, surround back {:.2f}",
++                     height_crossover, decorrelation, rear_width, near_radius, surround_back);
 +        }
 +        if (owns_objects && (solo_objects || height_scale != 1.0f)) {
 +            LOG_INFO(Audio_Sink, "Spatial: demo mode, solo objects={} height x{}", solo_objects,
@@ -948,8 +953,8 @@ index 0000000..2f8f555
 +    /// memory), so the F3 announcement plays inside the game's own output, not another device.
 +    void SynthesizeAnnouncements() {
 +        const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-+        static constexpr std::array<const wchar_t*, 4> phrases{
-+            L"Spatial, bed mode", L"Spatial, hybrid mode", L"Spatial, objects mode", L"Vanilla"};
++        static constexpr std::array<const wchar_t*, 6> phrases{
++            L"Spatial", L"Spatial", L"Spatial", L"Vanilla", L"Spatial only", L"Full mix"};
 +        for (std::size_t i = 0; i < phrases.size(); ++i) {
 +            ComPtr<ISpVoice> voice;
 +            ComPtr<ISpStream> sp;
@@ -987,7 +992,7 @@ index 0000000..2f8f555
 +        }
 +    }
 +
-+    /// F3 (or the Qt hotkey) cycles bed -> hybrid -> objects -> vanilla and announces it.
++    /// F3 (or the Qt hotkey) toggles Spatial (hybrid by default) <-> Vanilla and announces it.
 +    void PollToggleKey() {
 +        if (!owns_objects) {
 +            return;
@@ -1004,12 +1009,34 @@ index 0000000..2f8f555
 +            }
 +        }
 +        f3_was_down = down;
++        const bool f7_mod = ((GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_MENU) |
++                              GetAsyncKeyState(VK_SHIFT)) & 0x8000) != 0;
++        const bool f7_down = !f7_mod && (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
++        if (f7_down && !f7_was_down && pass_counter - last_solo_pass >= 25) {
++            DWORD pid = 0;
++            GetWindowThreadProcessId(GetForegroundWindow(), &pid);
++            if (pid == GetCurrentProcessId()) {
++                last_solo_pass = pass_counter;
++                solo_objects = !solo_objects;
++                LOG_INFO(Audio_Sink, "Spatial: F7 -> {}", solo_objects ? "spatial only (5.1 bed muted)" : "full mix");
++                const std::size_t idx = solo_objects ? 4 : 5;
++                if (announcements_ready.load(std::memory_order_acquire) &&
++                    !announcements[idx].empty()) {
++                    speech = &announcements[idx];
++                    speech_pos = 0;
++                } else {
++                    cue_freq = solo_objects ? 1760.0f : 880.0f;
++                    cue_left = SampleRate / 6;
++                }
++            }
++        }
++        f7_was_down = f7_down;
 +        // The Qt shortcut and the key poll can both see one press: count it once.
 +        if (presses == 0 || pass_counter - last_cycle_pass < 25) {
 +            return;
 +        }
 +        last_cycle_pass = pass_counter;
-+        mode = static_cast<Mode>((static_cast<int>(mode) + 1) % 4);
++        mode = (mode == Mode::Vanilla) ? active_mode : Mode::Vanilla;
 +        bed_mode = mode == Mode::Bed;
 +        hybrid_mode = mode == Mode::Hybrid;
 +        bus.SetEnabled(mode != Mode::Vanilla);
@@ -1056,17 +1083,33 @@ index 0000000..2f8f555
 +                bed[n * BedChannels + 1] = static_cast<s16>(std::clamp(bed[n * BedChannels + 1] + v, -32768, 32767));
 +            }
 +        }
++        // Overflow-only statics (backs, heights) must still be serviced every pass.
++        overflow_mix.assign(OverflowSpeakers.size() * frames, 0.0f);
++        // Constant-power placement of ITU 5.1's +-110 deg surrounds (SL/SR) across 7.1 Side
++        // (+-90 deg) and Back (+-150 deg) speakers when Spatial is active, so 5.1 bed reverb and
++        // field ambience engage the rear speakers naturally without bleeding music/dialogue back.
++        const bool split_surrounds = owns_objects && surround_back > 0.0f && mode != Mode::Vanilla;
++        const f32 side_gain = split_surrounds ? std::sqrt(1.0f - surround_back) : 1.0f;
++        const f32 back_gain = split_surrounds ? std::sqrt(surround_back) : 0.0f;
 +        for (std::size_t c = 0; c < BedChannels; ++c) {
 +            f32* out = GetObjectBuffer(statics[c].Get(), frames);
 +            if (!out) {
 +                continue;
 +            }
-+            for (u32 n = 0; n < frames; ++n) {
-+                out[n] = static_cast<f32>(bed[n * BedChannels + c]) * (1.0f / 32768.0f);
++            if (split_surrounds && (c == 4 || c == 5)) {
++                // OverflowSpeakers indices: 5 = BackLeft, 6 = BackRight.
++                f32* back = &overflow_mix[(c == 4 ? 5 : 6) * frames];
++                for (u32 n = 0; n < frames; ++n) {
++                    const f32 s = static_cast<f32>(bed[n * BedChannels + c]) * (1.0f / 32768.0f);
++                    out[n] = s * side_gain;
++                    back[n] += s * back_gain;
++                }
++            } else {
++                for (u32 n = 0; n < frames; ++n) {
++                    out[n] = static_cast<f32>(bed[n * BedChannels + c]) * (1.0f / 32768.0f);
++                }
 +            }
 +        }
-+        // Overflow-only statics (backs, heights) must still be serviced every pass.
-+        overflow_mix.assign(OverflowSpeakers.size() * frames, 0.0f);
 +    }
 +
 +    struct Pending {
@@ -1152,14 +1195,16 @@ index 0000000..2f8f555
 +                const f32 len = std::sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]);
 +                // Near field: blend from pointing to surrounding as the sound reaches the listener.
 +                (void)unstable; // spreading unstable sounds evenly sounded boxed in; see the hook
-+                // The game's own spread for this sound (near sounds and ambience are played wide
-+                // by TotK's panner), scaled by EDEN_SPATIAL_VANILLA_SPREAD.
-+                // Only for multi-emitter ambience (grass, leaves): single sounds stay exact points.
-+                // ...and only when the game re-picks the emitters (fixed emitter sets such as
-+                // crickets or birds in trees stay exact).
++                // Wide decoded stereo sounds (rivers, large waterfalls) keep their decoded L/R
++                // spread in the 7.1.4 bed (with zero all-pass phasing and full overhead lift).
++                // Discrete single/localized stereo sources stay razor-sharp dynamic objects.
++                const bool wide_stereo = b.stereo && (b.diffuse || b.spread > 0.2f);
 +                const f32 game_spread =
-+                    b.multipoint ? b.spread * std::clamp((b.repicked - 0.2f) / 0.4f, 0.0f, 1.0f)
-+                                 : 0.0f;
++                    wide_stereo
++                        ? b.spread
++                        : b.multipoint
++                              ? b.spread * std::clamp((b.repicked - 0.2f) / 0.4f, 0.0f, 1.0f)
++                              : 0.0f;
 +                const f32 spread = std::max(std::clamp((game_spread - 0.1f) / 0.6f, 0.0f, 1.0f) *
 +                                                vanilla_spread,
 +                                            (near_radius > 0.0f && len < near_radius)
@@ -1185,8 +1230,8 @@ index 0000000..2f8f555
 +                }
 +                pending.push_back(Pending{b.key, pos, b.volume, b.priority,
 +                                          {b.samples.begin(), b.samples.begin() + frames},
-+                                          spread, b.diffuse || spread > 0.3f, b.multipoint,
-+                                          b.shape});
++                                          spread, b.diffuse || wide_stereo || spread > 0.3f,
++                                          b.multipoint, b.shape});
 +            });
 +        }
 +
@@ -1206,25 +1251,13 @@ index 0000000..2f8f555
 +        // renders those channels like any speaker bed (smooth headphone virtualisation).
 +        last_bed_sounds = 0;
 +        if (bed_mode || hybrid_mode) {
-+            // Multi-emitter sounds are rendered as one smoothed directional distribution (see
-+            // RenderDistributions), the way TotK's own angular bins treat them.
-+            dist_now.clear();
 +            for (auto& p : pending) {
 +                if (hybrid_mode && !p.diffuse) {
 +                    continue;
 +                }
 +                ++last_bed_sounds;
-+                if (p.multipoint) {
-+                    const u64 base = p.key & ~(3ull << 60);
-+                    auto& d = dist_now[base];
-+                    const auto g = ComputeGains(p.position, p.spread, p.shape);
-+                    const f32 v = std::max(p.volume * object_gain, 0.0f);
-+                    for (std::size_t i = 0; i < g.size(); ++i) {
-+                        d.power[i] += g[i] * g[i] * v * v;
-+                    }
-+                    d.samples = &p.samples;
-+                    continue;
-+                }
++                // Extra copies (1..3) of a multi-point sound get a flat pure delay (11/19/29 ms)
++                // so twin waterfalls stay completely uncorrelated and phase-free behind you.
 +                if (const u32 copy = static_cast<u32>(p.key >> 60) & 3; copy != 0) {
 +                    auto dit = decorrelators.find(p.key);
 +                    if (dit == decorrelators.end()) {
@@ -1234,7 +1267,6 @@ index 0000000..2f8f555
 +                }
 +                PanToStatics(p, frames);
 +            }
-+            RenderDistributions(frames);
 +            if (hybrid_mode) {
 +                std::erase_if(pending, [](const Pending& p) { return p.diffuse; });
 +            } else {
@@ -1416,16 +1448,24 @@ index 0000000..2f8f555
 +                shape_total += x;
 +            }
 +            if (shape_total > 1e-6f) {
-+                // Spread part takes the shape of TotK's own 5.1 pan (power). Its surrounds sit
-+                // near 110 degrees: split them between our side (90) and back (150) speakers.
++                // Spread part takes the shape of TotK's own 5.1 pan (power), lifted into the
++                // overhead ring by elevation t so tall overhead stereo waterfalls stay overhead.
++                const f32 ear_p = std::cos(t * pi / 2.0f) * std::cos(t * pi / 2.0f);
++                const f32 top_p = 1.0f - ear_p;
 +                std::array<f32, 11> wide{};
-+                wide[0] = shape[0];
-+                wide[1] = shape[1];
-+                wide[2] = shape[2];
-+                wide[3] = shape[3] * 0.7f;
-+                wide[5] = shape[3] * 0.3f;
-+                wide[4] = shape[4] * 0.7f;
-+                wide[6] = shape[4] * 0.3f;
++                wide[0] = shape[0] * ear_p;
++                wide[1] = shape[1] * ear_p;
++                wide[2] = shape[2] * ear_p;
++                wide[3] = shape[3] * 0.7f * ear_p;
++                wide[5] = shape[3] * 0.3f * ear_p;
++                wide[4] = shape[4] * 0.7f * ear_p;
++                wide[6] = shape[4] * 0.3f * ear_p;
++                if (top_p > 1e-6f) {
++                    wide[7] = (shape[0] + 0.5f * shape[2]) * top_p; // TFL
++                    wide[8] = (shape[1] + 0.5f * shape[2]) * top_p; // TFR
++                    wide[9] = shape[3] * top_p;                     // TBL
++                    wide[10] = shape[4] * top_p;                    // TBR
++                }
 +                // Combine in power so the total stays 1 at every spread.
 +                for (std::size_t i = 0; i < gains.size(); ++i) {
 +                    const f32 pointed_p = gains[i] * gains[i];
@@ -1563,9 +1603,11 @@ index 0000000..2f8f555
 +    bool bed_mode{false};
 +    bool hybrid_mode{false};
 +    enum class Mode { Bed, Hybrid, Objects, Vanilla };
-+    Mode mode{Mode::Objects};
++    Mode active_mode{Mode::Hybrid};
++    Mode mode{Mode::Hybrid};
 +    u64 last_cycle_pass{0};
-+    std::array<std::vector<f32>, 4> announcements;
++    u64 last_solo_pass{0};
++    std::array<std::vector<f32>, 6> announcements;
 +    std::atomic<bool> announcements_ready{false};
 +    const std::vector<f32>* speech{nullptr};
 +    std::size_t speech_pos{0};
@@ -1573,6 +1615,7 @@ index 0000000..2f8f555
 +    f32 object_distance{DefaultObjectDistance};
 +    f32 rear_eq_db{0.0f};
 +    bool f3_was_down{false};
++    bool f7_was_down{false};
 +    f32 cue_freq{0.0f};
 +    f32 cue_phase{0.0f};
 +    u32 cue_left{0};
@@ -1582,6 +1625,7 @@ index 0000000..2f8f555
 +    f32 rear_width{0.0f};
 +    f32 near_radius{0.75f};
 +    f32 vanilla_spread{1.0f};
++    f32 surround_back{0.30f};
 +    u64 passes{};
 +    u32 heartbeat{};
 +    u32 last_bed_sounds{};
@@ -1755,10 +1799,10 @@ index 0000000..c9725b5
 +} // namespace AudioCore::Sink
 diff --git a/src/audio_core/spatial/object_bus.cpp b/src/audio_core/spatial/object_bus.cpp
 new file mode 100644
-index 0000000..2281cd3
+index 0000000..0ed1229
 --- /dev/null
 +++ b/src/audio_core/spatial/object_bus.cpp
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,510 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -1872,37 +1916,43 @@ index 0000000..2281cd3
 +    gains[voice_id] = gain;
 +}
 +
-+void ObjectBus::SetVanillaPan(u32 voice_id, std::span<const f32> v, u32 count) {
-+    // TotK 5.1 layout as speaker azimuths (degrees, +right): FL FR FC SL SR.
++namespace {
++struct PanStats {
++    f32 l2{0.0f};
++    f32 n_eff{1.0f};
++    f32 coherence_boost{1.0f};
++    f32 spread{0.0f};
++    std::array<f32, 5> shape{};
++};
++
++/// Analyses a 5.1 (or stereo) dry mix vector [FL, FR, FC, LFE, SL, SR] into RMS loudness,
++/// effective coherent speaker count, coherence loudness compensation, angular spread, and
++/// normalised 5-channel power shape.
++PanStats AnalysePan(std::span<const f32> v, u32 count) {
 +    static constexpr std::array<f32, 5> az{-30.0f, 30.0f, 0.0f, -110.0f, 110.0f};
++    PanStats out{};
 +    std::array<f32, 5> p{};
++    f32 l1 = 0.0f;
 +    if (count >= 6 && v.size() >= 6) {
 +        p = {v[0] * v[0], v[1] * v[1], v[2] * v[2], v[4] * v[4], v[5] * v[5]};
++        l1 = std::abs(v[0]) + std::abs(v[1]) + std::abs(v[2]) + std::abs(v[4]) + std::abs(v[5]);
 +    } else if (count == 2 && v.size() >= 2) {
 +        p = {v[0] * v[0], v[1] * v[1], 0.0f, 0.0f, 0.0f};
++        l1 = std::abs(v[0]) + std::abs(v[1]);
 +    } else {
-+        return;
++        return out;
 +    }
 +    f32 total = 0.0f;
 +    for (const f32 x : p) {
 +        total += x;
 +    }
 +    if (total < 1e-10f) {
-+        return;
++        return out;
 +    }
-+    // Effective number of coherent speakers driven by TotK's 5.1 pan: 1..2 for point sources,
-+    // 3..5 for wide multi-bin sounds (rivers, large waterfalls). Coherent 5.1 speakers sum
-+    // partially in amplitude on headphones, whereas decorrelated spatial rendering sums in
-+    // power; boost only wide sounds (n_eff > 2) to match vanilla loudness.
-+    f32 l1 = 0.0f;
-+    if (count >= 6 && v.size() >= 6) {
-+        l1 = std::abs(v[0]) + std::abs(v[1]) + std::abs(v[2]) + std::abs(v[4]) + std::abs(v[5]);
-+    } else if (count == 2 && v.size() >= 2) {
-+        l1 = std::abs(v[0]) + std::abs(v[1]);
-+    }
-+    const f32 n_eff = (l1 * l1) / total;
-+    const f32 target_boost =
-+        n_eff > 2.0f ? std::min(std::pow(n_eff / 2.0f, 0.4f), 1.6f) : 1.0f;
++    out.l2 = std::sqrt(total);
++    out.n_eff = (l1 * l1) / total;
++    out.coherence_boost =
++        out.n_eff > 2.0f ? std::min(std::pow(out.n_eff / 2.0f, 0.4f), 1.6f) : 1.0f;
 +    constexpr f32 rad = 3.14159265f / 180.0f;
 +    f32 sx = 0.0f, sz = 0.0f;
 +    for (std::size_t i = 0; i < p.size(); ++i) {
@@ -1910,11 +1960,9 @@ index 0000000..2281cd3
 +        sx += p[i] * std::sin(az[i] * rad);
 +        sz += p[i] * std::cos(az[i] * rad);
 +    }
++    out.shape = p;
 +    const f32 r = std::sqrt(sx * sx + sz * sz);
-+    f32 raw = 0.0f;
 +    if (count >= 6) {
-+        // Concentration a pairwise-panned point at the same azimuth would have: anything
-+        // lower is spread the game added on purpose (near sounds, ambience, wide emitters).
 +        const f32 a = std::atan2(sx, sz) / rad;
 +        static constexpr std::array<f32, 6> ring{-110.0f, -30.0f, 0.0f, 30.0f, 110.0f, 250.0f};
 +        f32 r_pt = 1.0f;
@@ -1932,11 +1980,20 @@ index 0000000..2281cd3
 +                break;
 +            }
 +        }
-+        raw = std::clamp(1.0f - r / std::max(r_pt, 1e-3f), 0.0f, 1.0f);
++        out.spread = std::clamp(1.0f - r / std::max(r_pt, 1e-3f), 0.0f, 1.0f);
++    }
++    return out;
++}
++} // namespace
++
++void ObjectBus::SetVanillaPan(u32 voice_id, std::span<const f32> v, u32 count) {
++    const PanStats st = AnalysePan(v, count);
++    if (st.l2 <= 0.0f) {
++        return;
 +    }
 +    std::unique_lock lk{placement_mutex};
 +    auto& vp = vanilla_pans[voice_id];
-+    vp.n_eff = n_eff;
++    vp.n_eff = st.n_eff;
 +    bool has_neg = false;
 +    for (std::size_t i = 0; i < 6 && i < v.size(); ++i) {
 +        vp.raw_vols[i] = v[i];
@@ -1948,16 +2005,16 @@ index 0000000..2281cd3
 +        vp.mid_side = true;
 +    }
 +    if (vp.fresh) {
-+        vp.spread = raw;
-+        vp.coherence_boost = target_boost;
-+        vp.shape = p;
++        vp.spread = st.spread;
++        vp.coherence_boost = st.coherence_boost;
++        vp.shape = st.shape;
 +        vp.fresh = false;
 +    } else {
 +        // ~100 ms smoothing at the renderer's 5 ms frames.
-+        vp.spread += (raw - vp.spread) * 0.05f;
-+        vp.coherence_boost += (target_boost - vp.coherence_boost) * 0.05f;
-+        for (std::size_t i = 0; i < p.size(); ++i) {
-+            vp.shape[i] += (p[i] - vp.shape[i]) * 0.05f;
++        vp.spread += (st.spread - vp.spread) * 0.05f;
++        vp.coherence_boost += (st.coherence_boost - vp.coherence_boost) * 0.05f;
++        for (std::size_t i = 0; i < st.shape.size(); ++i) {
++            vp.shape[i] += (st.shape[i] - vp.shape[i]) * 0.05f;
 +        }
 +    }
 +}
@@ -1981,12 +2038,20 @@ index 0000000..2281cd3
 +        return false;
 +    }
 +    std::shared_lock lk{placement_mutex};
-+    if (const auto vp = vanilla_pans.find(voice_id); vp != vanilla_pans.end() && vp->second.mid_side) {
++    const auto it = placements.find(voice_id);
++    if (it == placements.end() ||
++        std::chrono::steady_clock::now() - it->second.updated >= PlacementTimeout) {
 +        return false;
 +    }
-+    const auto it = placements.find(voice_id);
-+    return it != placements.end() &&
-+           std::chrono::steady_clock::now() - it->second.updated < PlacementTimeout;
++    // Unpaired voice with inverted Mid/Side mix volumes: never place as a broken mono object.
++    // Paired stereo voices (stereo_role != 0) ARE placed and cleanly decoded in EndFrame.
++    if (it->second.stereo_role == 0) {
++        if (const auto vp = vanilla_pans.find(voice_id);
++            vp != vanilla_pans.end() && vp->second.mid_side) {
++            return false;
++        }
++    }
++    return true;
 +}
 +
 +void ObjectBus::Write(u32 voice_id, std::span<const s32> mix_samples) {
@@ -2010,6 +2075,7 @@ index 0000000..2281cd3
 +    }
 +    Entry entry{
 +        .key = (static_cast<u64>(placement.serial) << 32) | voice_id,
++        .voice_id = voice_id,
 +        .placement = placement,
 +        .samples = std::vector<f32>(mix_samples.size()),
 +    };
@@ -2027,14 +2093,99 @@ index 0000000..2281cd3
 +    }
 +    // Frames with no tagged voices still advance the timeline.
 +    building.frames = sample_count;
++    // Mid/Side stereo decoding for paired 2-channel 3D sounds:
++    // TotK encodes stereo 3D sounds as Mid (ch0: +L/+R) and Side (ch1: +L/-R) with negative mix
++    // volumes on ch1. Decode back to exact studio L = 0.5*(M+S) and R = 0.5*(M-S) with exact
++    // channel vectors vL = v0 + v1 and vR = v0 - v1 before queuing to the spatial sink.
++    {
++        std::shared_lock lk{placement_mutex};
++        for (std::size_t i = 0; i < building.entries.size(); ++i) {
++            auto& e0 = building.entries[i];
++            if (e0.placement.stereo_role == 0) {
++                continue;
++            }
++            if (e0.placement.stereo_role == 2) {
++                // Check if this secondary channel is an orphan Mid/Side voice without its primary.
++                bool has_partner = false;
++                for (const auto& o : building.entries) {
++                    if (o.voice_id == e0.placement.stereo_partner && o.placement.stereo_role == 1) {
++                        has_partner = true;
++                        break;
++                    }
++                }
++                if (!has_partner) {
++                    if (const auto vp = vanilla_pans.find(e0.voice_id);
++                        vp != vanilla_pans.end() && vp->second.mid_side) {
++                        e0.placement.volume = 0.0f;
++                    }
++                }
++                continue;
++            }
++            // stereo_role == 1 (Primary/L): find Secondary/R partner in this same frame.
++            Entry* e1 = nullptr;
++            for (auto& o : building.entries) {
++                if (o.voice_id == e0.placement.stereo_partner && o.placement.stereo_role == 2) {
++                    e1 = &o;
++                    break;
++                }
++            }
++            const auto vp0 = vanilla_pans.find(e0.voice_id);
++            const auto vp1 = e1 ? vanilla_pans.find(e1->voice_id) : vanilla_pans.end();
++            const bool is_ms = (vp0 != vanilla_pans.end() && vp0->second.mid_side) ||
++                               (vp1 != vanilla_pans.end() && vp1->second.mid_side);
++            if (!e1 || e0.samples.size() != e1->samples.size()) {
++                if (is_ms) {
++                    e0.placement.volume = 0.0f;
++                }
++                continue;
++            }
++            ++stereo_pairs;
++            if (is_ms && vp0 != vanilla_pans.end() && vp1 != vanilla_pans.end()) {
++                ++stereo_mid_side;
++                const std::size_t n_samp = e0.samples.size();
++                for (std::size_t n = 0; n < n_samp; ++n) {
++                    const f32 m = e0.samples[n];
++                    const f32 s = e1->samples[n];
++                    e0.samples[n] = 0.5f * (m + s);
++                    e1->samples[n] = 0.5f * (m - s);
++                }
++                const auto& v0 = vp0->second.raw_vols;
++                const auto& v1 = vp1->second.raw_vols;
++                std::array<f32, 6> vL{}, vR{};
++                f32 p0_all = 0.0f;
++                for (std::size_t c = 0; c < 6; ++c) {
++                    vL[c] = v0[c] + v1[c];
++                    vR[c] = v0[c] - v1[c];
++                    p0_all += v0[c] * v0[c];
++                }
++                f32 chain_gain = 1.0f;
++                if (const auto g0 = gains.find(e0.voice_id);
++                    g0 != gains.end() && p0_all > 1e-10f) {
++                    chain_gain = std::clamp(g0->second / std::sqrt(p0_all), 0.0f, 4.0f);
++                }
++                const PanStats stL = AnalysePan(vL, 6);
++                const PanStats stR = AnalysePan(vR, 6);
++                e0.placement.volume =
++                    stL.l2 * chain_gain * stL.coherence_boost * e0.placement.object_share;
++                e0.placement.vanilla_spread = stL.spread;
++                e0.placement.vanilla_shape = stL.shape;
++                e1->placement.volume =
++                    stR.l2 * chain_gain * stR.coherence_boost * e1->placement.object_share;
++                e1->placement.vanilla_spread = stR.spread;
++                e1->placement.vanilla_shape = stR.shape;
++            }
++        }
++    }
 +    const auto now = std::chrono::steady_clock::now();
 +    if (now - last_diag > std::chrono::seconds(5)) {
 +        last_diag = now;
 +        LOG_INFO(Audio_Sink,
 +                 "Spatial bus 5s: placed voice-commands mono={} multichannel={}; object sends: "
-+                 "dry replaced={} effect kept={}; queue max-depth={} dropped={}",
++                 "dry replaced={} effect kept={}; stereo pairs={} (mid-side={}); queue max-depth={} dropped={}",
 +                 placed_mono.exchange(0), placed_multi.exchange(0), sends_dry.exchange(0),
-+                 sends_wet.exchange(0), max_depth, dropped_packets);
++                 sends_wet.exchange(0), stereo_pairs, stereo_mid_side, max_depth, dropped_packets);
++        stereo_pairs = 0;
++        stereo_mid_side = 0;
 +        max_depth = 0;
 +        dropped_packets = 0;
 +        u32 sharp = 0, mid = 0, wide = 0;
@@ -2126,6 +2277,7 @@ index 0000000..2281cd3
 +                .priority = placement.priority,
 +                .samples = scratch[key],
 +                .diffuse = placement.wide || placement.object_share < 0.99f,
++                .stereo = placement.stereo_role != 0,
 +                .spread = placement.vanilla_spread,
 +                .shape = placement.vanilla_shape,
 +                .repicked = placement.repicked,
@@ -2143,8 +2295,12 @@ index 0000000..2281cd3
 +                .volume = placement.volume * placement.weights[k],
 +                .priority = placement.priority,
 +                .samples = scratch[key],
-+                .diffuse = placement.wide || placement.object_share < 0.99f,
++                // Multi-point area/twin sounds (e.g. twin shrine waterfalls) stay in the 7.1.4 bed
++                // in hybrid mode so they keep their natural largeness instead of thinning into
++                // pinpoint dynamic objects.
++                .diffuse = true,
 +                .multipoint = true,
++                .stereo = placement.stereo_role != 0,
 +                .spread = placement.vanilla_spread,
 +                .shape = placement.vanilla_shape,
 +                .repicked = placement.repicked,
@@ -2159,10 +2315,10 @@ index 0000000..2281cd3
 +} // namespace AudioCore::Spatial
 diff --git a/src/audio_core/spatial/object_bus.h b/src/audio_core/spatial/object_bus.h
 new file mode 100644
-index 0000000..17cd2fe
+index 0000000..8ddfd70
 --- /dev/null
 +++ b/src/audio_core/spatial/object_bus.h
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,169 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -2199,6 +2355,10 @@ index 0000000..17cd2fe
 +    f32 object_share{1.0f};
 +    f32 bed_share{0.0f};
 +    bool wide{false};
++    /// Stereo pair metadata for 2-channel 3D sounds (0 = mono, 1 = primary/L, 2 = secondary/R).
++    /// When the secondary channel uses Mid/Side (-g) matrixing, ObjectBus decodes L/R in EndFrame.
++    u8 stereo_role{0};
++    u32 stereo_partner{0};
 +    /// Filled by the bus from the game's own 5.1 pan of this voice (see SetVanillaPan).
 +    f32 vanilla_spread{0.0f};
 +    /// 0..1: how much the game re-picks this sound's emitter points every update (set by the
@@ -2278,6 +2438,7 @@ index 0000000..17cd2fe
 +private:
 +    struct Entry {
 +        u64 key;
++        u32 voice_id;
 +        Placement placement;
 +        std::vector<f32> samples;
 +    };
@@ -2309,6 +2470,8 @@ index 0000000..17cd2fe
 +    std::atomic<u64> placed_multi{};
 +    std::atomic<u64> sends_dry{};
 +    std::atomic<u64> sends_wet{};
++    u64 stereo_pairs{};
++    u64 stereo_mid_side{};
 +    std::atomic<bool> enabled{true};
 +    std::atomic<int> toggle_cue{0};
 +    std::atomic<int> cycle_requests{0};
@@ -2327,10 +2490,10 @@ index 0000000..17cd2fe
 +} // namespace AudioCore::Spatial
 diff --git a/src/audio_core/spatial/object_source.h b/src/audio_core/spatial/object_source.h
 new file mode 100644
-index 0000000..e3ef0d6
+index 0000000..ca07d5c
 --- /dev/null
 +++ b/src/audio_core/spatial/object_source.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,58 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -2365,6 +2528,8 @@ index 0000000..e3ef0d6
 +    bool diffuse{false};
 +    /// One of several emitter points of the same sound (key bits 60-61 = point slot).
 +    bool multipoint{false};
++    /// One half (L or R) of a decoded 3D stereo pair (naturally decorrelated, no all-pass).
++    bool stereo{false};
 +    /// How spread out TotK's own panner plays this sound (0 = a point, 1 = all around), measured
 +    /// from the game's 5.1 mix volumes, and that 5.1 power shape (FL FR FC SL SR, sum 1).
 +    f32 spread{0.0f};
@@ -2531,10 +2696,10 @@ index c7141fd..9460d7e 100644
      std::array<uint64_t, 8> args;
 diff --git a/src/core/hle/kernel/svc/svc_totk_spatial.cpp b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
 new file mode 100644
-index 0000000..6b04f01
+index 0000000..8ee4ae1
 --- /dev/null
 +++ b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
-@@ -0,0 +1,1206 @@
+@@ -0,0 +1,1257 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -3466,20 +3631,22 @@ index 0000000..6b04f01
 +                                j.repick);
 +            LOG_INFO(Kernel_SVC, "TotK spatial bins sound={:#x}{}", sound, line);
 +        }
-+        // Stereo / multichannel 3D sounds (channels >= 2): TotK splits stereo recordings (rivers,
-+        // waterfalls, wide ambience) into two mono voices using Mid/Side (+g / -g) matrixing.
-+        // Turning them into independent mono objects strips the phase inversion and causes heavy
-+        // phasing and stereo cancellation. Leave them in TotK's native 5.1 bed.
-+        if (channels >= 2) {
++        static const bool stereo_on = [] {
++            const char* v = std::getenv("EDEN_SPATIAL_STEREO");
++            return !v || v[0] != '0'; // on by default: decode Mid/Side stereo into paired L/R Atmos
++        }();
++        // Multichannel (> 2 ch) or disabled stereo stays in TotK's native 5.1 bed.
++        // 2-channel stereo sounds (rivers, waterfalls, fires, shrines) are decoded back to clean
++        // L/R in ObjectBus::EndFrame and placed as a true 3D stereo pair (zero all-pass phasing).
++        if (channels > 2 || (channels == 2 && !stereo_on)) {
 +            hand_back = true;
 +            ++g_stats.stereo_kept;
 +        }
-+        // Wide ground-level area sounds (e.g. a river spanning 9+ bins across the horizon with no
-+        // overhead height): TotK's 64-bin panner already renders all bins smoothly with real
-+        // per-bin spread and full coherent loudness; splitting into a few discrete lobes makes the
-+        // river break into separate points. Overhead wide sounds (el >= 10 deg, tall waterfalls)
-+        // still stay in our 7.1.4 spatial pipeline for true height.
-+        if (!hand_back && field_ambience_on && placement.wide) {
++        // Wide ground-level MONO area sounds (e.g. a mono river layer spanning 9+ bins across the
++        // horizon with no overhead height): TotK's 64-bin panner renders them seamlessly without
++        // discrete lobe gaps. Wide STEREO sounds (channels == 2) and overhead wide sounds
++        // (el >= 10 deg, tall waterfalls) stay in our spatial pipeline.
++        if (!hand_back && channels == 1 && field_ambience_on && placement.wide) {
 +            f32 max_el = -90.0f;
 +            if (best.n > 0) {
 +                for (u32 k = 0; k < best.n; ++k) {
@@ -3678,36 +3845,85 @@ index 0000000..6b04f01
 +        }
 +    }
 +    auto& bus = AudioCore::Spatial::ObjectBus::Get();
++    std::array<u32, 8> ch_nodes{};
++    u32 ch_count = 0;
 +    for (u32 c = 0; c < channels && c < 8 && node != 0; ++c) {
 +        const u64 chobj = node - static_cast<s64>(delta);
 +        const u64 vinfo = mem.Read64(chobj + L.channel_voicetype);
 +        if (vinfo != 0) {
-+            const u32 node_id = mem.Read32(vinfo + L.voiceinfo_node_id);
-+            u32 serial;
-+            {
-+                std::scoped_lock lk{g_points_mutex};
-+                auto& owner = g_owner[node_id];
-+                auto& s = g_serials[node_id];
-+                if (owner != sound) {
-+                    owner = sound;
-+                    ++s;
-+                }
-+                serial = s;
-+            }
-+            {
-+                std::scoped_lock lk{g_points_mutex};
-+                ++g_stats.voices;
-+            }
-+            if (hand_back) {
-+                // Not placed at all: the voice plays exactly as in vanilla.
-+                bus.ClearPlacement(node_id);
-+            } else {
-+                auto voice_placement = placement;
-+                voice_placement.serial = serial;
-+                bus.SetPlacement(node_id, voice_placement);
-+            }
++            ch_nodes[ch_count++] = mem.Read32(vinfo + L.voiceinfo_node_id);
 +        }
 +        node = mem.Read64(node + 8);
++    }
++    const auto rotate_y = [](const AudioCore::Spatial::Position& p, f32 rad) {
++        const f32 c = std::cos(rad), s = std::sin(rad);
++        return AudioCore::Spatial::Position{p[0] * c - p[2] * s, p[1], p[0] * s + p[2] * c};
++    };
++    const bool stereo_pair = !hand_back && channels == 2 && ch_count == 2;
++    AudioCore::Spatial::Position stereo_pos_l = best.local;
++    AudioCore::Spatial::Position stereo_pos_r = best.local;
++    if (stereo_pair) {
++        if (built_arc && placement.count >= 2) {
++            // Left half of the unwrapped 64-bin arc -> L; right half -> R.
++            const u32 half = placement.count / 2;
++            const auto blend_pts = [&](u32 a, u32 b) {
++                AudioCore::Spatial::Position acc{};
++                f32 wsum = 0.0f;
++                for (u32 k = a; k < b; ++k) {
++                    const f32 w = std::max(placement.weights[k], 1e-4f);
++                    acc[0] += placement.points[k][0] * w;
++                    acc[1] += placement.points[k][1] * w;
++                    acc[2] += placement.points[k][2] * w;
++                    wsum += w;
++                }
++                if (wsum > 0.0f) {
++                    acc[0] /= wsum;
++                    acc[1] /= wsum;
++                    acc[2] /= wsum;
++                }
++                return acc;
++            };
++            stereo_pos_l = blend_pts(0, half);
++            stereo_pos_r = blend_pts(half, placement.count);
++        } else {
++            // Spread L and R symmetrically around the emitter's direction at its exact elevation:
++            // +/-15 deg at distance, widening smoothly to +/-35 deg up close.
++            const f32 half_deg = std::clamp(35.0f - best.distance * 1.0f, 15.0f, 35.0f);
++            const f32 half_rad = half_deg * (3.14159265f / 180.0f);
++            stereo_pos_l = rotate_y(best.local, -half_rad);
++            stereo_pos_r = rotate_y(best.local, +half_rad);
++        }
++    }
++    for (u32 c = 0; c < ch_count; ++c) {
++        const u32 node_id = ch_nodes[c];
++        u32 serial;
++        {
++            std::scoped_lock lk{g_points_mutex};
++            auto& owner = g_owner[node_id];
++            auto& s = g_serials[node_id];
++            if (owner != sound) {
++                owner = sound;
++                ++s;
++            }
++            serial = s;
++            ++g_stats.voices;
++        }
++        if (hand_back) {
++            // Not placed at all: the voice plays exactly as in vanilla.
++            bus.ClearPlacement(node_id);
++        } else if (stereo_pair) {
++            auto voice_placement = placement;
++            voice_placement.serial = serial;
++            voice_placement.count = 1;
++            voice_placement.position = c == 0 ? stereo_pos_l : stereo_pos_r;
++            voice_placement.stereo_role = c == 0 ? 1 : 2;
++            voice_placement.stereo_partner = ch_nodes[1 - c];
++            bus.SetPlacement(node_id, voice_placement);
++        } else {
++            auto voice_placement = placement;
++            voice_placement.serial = serial;
++            bus.SetPlacement(node_id, voice_placement);
++        }
 +    }
 +}
 +

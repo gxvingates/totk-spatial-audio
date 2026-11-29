@@ -2,7 +2,8 @@
 rem TotK Spatial Audio launcher. Put this file next to the patched eden.exe and set the game
 rem path at the bottom (or set TOTK_GAME before running). Output goes to the audio device chosen
 rem in Eden's settings (Audio > Output engine: Spatial).
-rem   F3 in game = cycle bed -> hybrid -> objects -> vanilla (a voice announces each mode).
+rem   F3 in game = toggle Spatial (hybrid) <-> Vanilla (a voice announces each mode).
+rem   F7 in game = toggle Spatial only (mute 5.1 bed) <-> Full mix, to verify what is in Atmos.
 rem
 rem   EDEN_SPATIAL_RENDER   bed     = positions panned across 7.1.4 virtual speakers (headphones)
 rem                         objects = each sound sent as its own Atmos/DTS:X object
@@ -21,6 +22,8 @@ rem                                   of pointing (stops near-camera sounds flic
 rem   EDEN_SPATIAL_HANDBACK           1 = (experimental, misfires) sounds whose direction jumps
 rem                                   go back to TotK's own pan; 0 = always positioned
 rem   EDEN_SPATIAL_REAR_SPREAD        0-1, blend sounds behind you into TotK's own mix
+rem   EDEN_SPATIAL_SURROUND_BACK      0-0.5, share of 5.1 bed surrounds sent to 7.1 BackLeft/Right
+rem                                   (0.30 matches ITU 5.1 +-110 deg; 0 = sides only)
 rem   Objects mode only:
 rem   EDEN_SPATIAL_OBJECT_DISTANCE    object distance in meters (1 sounded best on headphones)
 rem   EDEN_SPATIAL_REAR_EQ            headphone rear-tone compensation, dB (0 on speakers)
@@ -33,8 +36,9 @@ set EDEN_SPATIAL_VANILLA_SPREAD=1
 set EDEN_SPATIAL_NEAR=0.75
 set EDEN_SPATIAL_HANDBACK=0
 set EDEN_SPATIAL_REAR_SPREAD=0
+set EDEN_SPATIAL_SURROUND_BACK=0.30
 set EDEN_SPATIAL_OBJECT_DISTANCE=1
-set EDEN_SPATIAL_REAR_EQ=6
+set EDEN_SPATIAL_REAR_EQ=3
 if not defined TOTK_GAME set "TOTK_GAME=C:\Games\TotK.xci"
 if exist "%TOTK_GAME%" goto run
 echo Game not found: "%TOTK_GAME%"

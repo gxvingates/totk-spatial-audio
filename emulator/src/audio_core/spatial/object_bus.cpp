@@ -111,37 +111,43 @@ void ObjectBus::SetGain(u32 voice_id, f32 gain) {
     gains[voice_id] = gain;
 }
 
-void ObjectBus::SetVanillaPan(u32 voice_id, std::span<const f32> v, u32 count) {
-    // TotK 5.1 layout as speaker azimuths (degrees, +right): FL FR FC SL SR.
+namespace {
+struct PanStats {
+    f32 l2{0.0f};
+    f32 n_eff{1.0f};
+    f32 coherence_boost{1.0f};
+    f32 spread{0.0f};
+    std::array<f32, 5> shape{};
+};
+
+/// Analyses a 5.1 (or stereo) dry mix vector [FL, FR, FC, LFE, SL, SR] into RMS loudness,
+/// effective coherent speaker count, coherence loudness compensation, angular spread, and
+/// normalised 5-channel power shape.
+PanStats AnalysePan(std::span<const f32> v, u32 count) {
     static constexpr std::array<f32, 5> az{-30.0f, 30.0f, 0.0f, -110.0f, 110.0f};
+    PanStats out{};
     std::array<f32, 5> p{};
+    f32 l1 = 0.0f;
     if (count >= 6 && v.size() >= 6) {
         p = {v[0] * v[0], v[1] * v[1], v[2] * v[2], v[4] * v[4], v[5] * v[5]};
+        l1 = std::abs(v[0]) + std::abs(v[1]) + std::abs(v[2]) + std::abs(v[4]) + std::abs(v[5]);
     } else if (count == 2 && v.size() >= 2) {
         p = {v[0] * v[0], v[1] * v[1], 0.0f, 0.0f, 0.0f};
+        l1 = std::abs(v[0]) + std::abs(v[1]);
     } else {
-        return;
+        return out;
     }
     f32 total = 0.0f;
     for (const f32 x : p) {
         total += x;
     }
     if (total < 1e-10f) {
-        return;
+        return out;
     }
-    // Effective number of coherent speakers driven by TotK's 5.1 pan: 1..2 for point sources,
-    // 3..5 for wide multi-bin sounds (rivers, large waterfalls). Coherent 5.1 speakers sum
-    // partially in amplitude on headphones, whereas decorrelated spatial rendering sums in
-    // power; boost only wide sounds (n_eff > 2) to match vanilla loudness.
-    f32 l1 = 0.0f;
-    if (count >= 6 && v.size() >= 6) {
-        l1 = std::abs(v[0]) + std::abs(v[1]) + std::abs(v[2]) + std::abs(v[4]) + std::abs(v[5]);
-    } else if (count == 2 && v.size() >= 2) {
-        l1 = std::abs(v[0]) + std::abs(v[1]);
-    }
-    const f32 n_eff = (l1 * l1) / total;
-    const f32 target_boost =
-        n_eff > 2.0f ? std::min(std::pow(n_eff / 2.0f, 0.4f), 1.6f) : 1.0f;
+    out.l2 = std::sqrt(total);
+    out.n_eff = (l1 * l1) / total;
+    out.coherence_boost =
+        out.n_eff > 2.0f ? std::min(std::pow(out.n_eff / 2.0f, 0.4f), 1.6f) : 1.0f;
     constexpr f32 rad = 3.14159265f / 180.0f;
     f32 sx = 0.0f, sz = 0.0f;
     for (std::size_t i = 0; i < p.size(); ++i) {
@@ -149,11 +155,9 @@ void ObjectBus::SetVanillaPan(u32 voice_id, std::span<const f32> v, u32 count) {
         sx += p[i] * std::sin(az[i] * rad);
         sz += p[i] * std::cos(az[i] * rad);
     }
+    out.shape = p;
     const f32 r = std::sqrt(sx * sx + sz * sz);
-    f32 raw = 0.0f;
     if (count >= 6) {
-        // Concentration a pairwise-panned point at the same azimuth would have: anything
-        // lower is spread the game added on purpose (near sounds, ambience, wide emitters).
         const f32 a = std::atan2(sx, sz) / rad;
         static constexpr std::array<f32, 6> ring{-110.0f, -30.0f, 0.0f, 30.0f, 110.0f, 250.0f};
         f32 r_pt = 1.0f;
@@ -171,11 +175,20 @@ void ObjectBus::SetVanillaPan(u32 voice_id, std::span<const f32> v, u32 count) {
                 break;
             }
         }
-        raw = std::clamp(1.0f - r / std::max(r_pt, 1e-3f), 0.0f, 1.0f);
+        out.spread = std::clamp(1.0f - r / std::max(r_pt, 1e-3f), 0.0f, 1.0f);
+    }
+    return out;
+}
+} // namespace
+
+void ObjectBus::SetVanillaPan(u32 voice_id, std::span<const f32> v, u32 count) {
+    const PanStats st = AnalysePan(v, count);
+    if (st.l2 <= 0.0f) {
+        return;
     }
     std::unique_lock lk{placement_mutex};
     auto& vp = vanilla_pans[voice_id];
-    vp.n_eff = n_eff;
+    vp.n_eff = st.n_eff;
     bool has_neg = false;
     for (std::size_t i = 0; i < 6 && i < v.size(); ++i) {
         vp.raw_vols[i] = v[i];
@@ -187,16 +200,16 @@ void ObjectBus::SetVanillaPan(u32 voice_id, std::span<const f32> v, u32 count) {
         vp.mid_side = true;
     }
     if (vp.fresh) {
-        vp.spread = raw;
-        vp.coherence_boost = target_boost;
-        vp.shape = p;
+        vp.spread = st.spread;
+        vp.coherence_boost = st.coherence_boost;
+        vp.shape = st.shape;
         vp.fresh = false;
     } else {
         // ~100 ms smoothing at the renderer's 5 ms frames.
-        vp.spread += (raw - vp.spread) * 0.05f;
-        vp.coherence_boost += (target_boost - vp.coherence_boost) * 0.05f;
-        for (std::size_t i = 0; i < p.size(); ++i) {
-            vp.shape[i] += (p[i] - vp.shape[i]) * 0.05f;
+        vp.spread += (st.spread - vp.spread) * 0.05f;
+        vp.coherence_boost += (st.coherence_boost - vp.coherence_boost) * 0.05f;
+        for (std::size_t i = 0; i < st.shape.size(); ++i) {
+            vp.shape[i] += (st.shape[i] - vp.shape[i]) * 0.05f;
         }
     }
 }
@@ -220,12 +233,20 @@ bool ObjectBus::IsPlaced(u32 voice_id) const {
         return false;
     }
     std::shared_lock lk{placement_mutex};
-    if (const auto vp = vanilla_pans.find(voice_id); vp != vanilla_pans.end() && vp->second.mid_side) {
+    const auto it = placements.find(voice_id);
+    if (it == placements.end() ||
+        std::chrono::steady_clock::now() - it->second.updated >= PlacementTimeout) {
         return false;
     }
-    const auto it = placements.find(voice_id);
-    return it != placements.end() &&
-           std::chrono::steady_clock::now() - it->second.updated < PlacementTimeout;
+    // Unpaired voice with inverted Mid/Side mix volumes: never place as a broken mono object.
+    // Paired stereo voices (stereo_role != 0) ARE placed and cleanly decoded in EndFrame.
+    if (it->second.stereo_role == 0) {
+        if (const auto vp = vanilla_pans.find(voice_id);
+            vp != vanilla_pans.end() && vp->second.mid_side) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void ObjectBus::Write(u32 voice_id, std::span<const s32> mix_samples) {
@@ -249,6 +270,7 @@ void ObjectBus::Write(u32 voice_id, std::span<const s32> mix_samples) {
     }
     Entry entry{
         .key = (static_cast<u64>(placement.serial) << 32) | voice_id,
+        .voice_id = voice_id,
         .placement = placement,
         .samples = std::vector<f32>(mix_samples.size()),
     };
@@ -266,14 +288,99 @@ void ObjectBus::EndFrame(u32 session_id, u32 sample_count) {
     }
     // Frames with no tagged voices still advance the timeline.
     building.frames = sample_count;
+    // Mid/Side stereo decoding for paired 2-channel 3D sounds:
+    // TotK encodes stereo 3D sounds as Mid (ch0: +L/+R) and Side (ch1: +L/-R) with negative mix
+    // volumes on ch1. Decode back to exact studio L = 0.5*(M+S) and R = 0.5*(M-S) with exact
+    // channel vectors vL = v0 + v1 and vR = v0 - v1 before queuing to the spatial sink.
+    {
+        std::shared_lock lk{placement_mutex};
+        for (std::size_t i = 0; i < building.entries.size(); ++i) {
+            auto& e0 = building.entries[i];
+            if (e0.placement.stereo_role == 0) {
+                continue;
+            }
+            if (e0.placement.stereo_role == 2) {
+                // Check if this secondary channel is an orphan Mid/Side voice without its primary.
+                bool has_partner = false;
+                for (const auto& o : building.entries) {
+                    if (o.voice_id == e0.placement.stereo_partner && o.placement.stereo_role == 1) {
+                        has_partner = true;
+                        break;
+                    }
+                }
+                if (!has_partner) {
+                    if (const auto vp = vanilla_pans.find(e0.voice_id);
+                        vp != vanilla_pans.end() && vp->second.mid_side) {
+                        e0.placement.volume = 0.0f;
+                    }
+                }
+                continue;
+            }
+            // stereo_role == 1 (Primary/L): find Secondary/R partner in this same frame.
+            Entry* e1 = nullptr;
+            for (auto& o : building.entries) {
+                if (o.voice_id == e0.placement.stereo_partner && o.placement.stereo_role == 2) {
+                    e1 = &o;
+                    break;
+                }
+            }
+            const auto vp0 = vanilla_pans.find(e0.voice_id);
+            const auto vp1 = e1 ? vanilla_pans.find(e1->voice_id) : vanilla_pans.end();
+            const bool is_ms = (vp0 != vanilla_pans.end() && vp0->second.mid_side) ||
+                               (vp1 != vanilla_pans.end() && vp1->second.mid_side);
+            if (!e1 || e0.samples.size() != e1->samples.size()) {
+                if (is_ms) {
+                    e0.placement.volume = 0.0f;
+                }
+                continue;
+            }
+            ++stereo_pairs;
+            if (is_ms && vp0 != vanilla_pans.end() && vp1 != vanilla_pans.end()) {
+                ++stereo_mid_side;
+                const std::size_t n_samp = e0.samples.size();
+                for (std::size_t n = 0; n < n_samp; ++n) {
+                    const f32 m = e0.samples[n];
+                    const f32 s = e1->samples[n];
+                    e0.samples[n] = 0.5f * (m + s);
+                    e1->samples[n] = 0.5f * (m - s);
+                }
+                const auto& v0 = vp0->second.raw_vols;
+                const auto& v1 = vp1->second.raw_vols;
+                std::array<f32, 6> vL{}, vR{};
+                f32 p0_all = 0.0f;
+                for (std::size_t c = 0; c < 6; ++c) {
+                    vL[c] = v0[c] + v1[c];
+                    vR[c] = v0[c] - v1[c];
+                    p0_all += v0[c] * v0[c];
+                }
+                f32 chain_gain = 1.0f;
+                if (const auto g0 = gains.find(e0.voice_id);
+                    g0 != gains.end() && p0_all > 1e-10f) {
+                    chain_gain = std::clamp(g0->second / std::sqrt(p0_all), 0.0f, 4.0f);
+                }
+                const PanStats stL = AnalysePan(vL, 6);
+                const PanStats stR = AnalysePan(vR, 6);
+                e0.placement.volume =
+                    stL.l2 * chain_gain * stL.coherence_boost * e0.placement.object_share;
+                e0.placement.vanilla_spread = stL.spread;
+                e0.placement.vanilla_shape = stL.shape;
+                e1->placement.volume =
+                    stR.l2 * chain_gain * stR.coherence_boost * e1->placement.object_share;
+                e1->placement.vanilla_spread = stR.spread;
+                e1->placement.vanilla_shape = stR.shape;
+            }
+        }
+    }
     const auto now = std::chrono::steady_clock::now();
     if (now - last_diag > std::chrono::seconds(5)) {
         last_diag = now;
         LOG_INFO(Audio_Sink,
                  "Spatial bus 5s: placed voice-commands mono={} multichannel={}; object sends: "
-                 "dry replaced={} effect kept={}; queue max-depth={} dropped={}",
+                 "dry replaced={} effect kept={}; stereo pairs={} (mid-side={}); queue max-depth={} dropped={}",
                  placed_mono.exchange(0), placed_multi.exchange(0), sends_dry.exchange(0),
-                 sends_wet.exchange(0), max_depth, dropped_packets);
+                 sends_wet.exchange(0), stereo_pairs, stereo_mid_side, max_depth, dropped_packets);
+        stereo_pairs = 0;
+        stereo_mid_side = 0;
         max_depth = 0;
         dropped_packets = 0;
         u32 sharp = 0, mid = 0, wide = 0;
@@ -365,6 +472,7 @@ void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
                 .priority = placement.priority,
                 .samples = scratch[key],
                 .diffuse = placement.wide || placement.object_share < 0.99f,
+                .stereo = placement.stereo_role != 0,
                 .spread = placement.vanilla_spread,
                 .shape = placement.vanilla_shape,
                 .repicked = placement.repicked,
@@ -382,8 +490,12 @@ void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
                 .volume = placement.volume * placement.weights[k],
                 .priority = placement.priority,
                 .samples = scratch[key],
-                .diffuse = placement.wide || placement.object_share < 0.99f,
+                // Multi-point area/twin sounds (e.g. twin shrine waterfalls) stay in the 7.1.4 bed
+                // in hybrid mode so they keep their natural largeness instead of thinning into
+                // pinpoint dynamic objects.
+                .diffuse = true,
                 .multipoint = true,
+                .stereo = placement.stereo_role != 0,
                 .spread = placement.vanilla_spread,
                 .shape = placement.vanilla_shape,
                 .repicked = placement.repicked,

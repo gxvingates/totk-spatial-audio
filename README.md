@@ -40,26 +40,21 @@ It runs on a patched build of the [Eden](https://git.eden-emu.dev/eden-emu/eden)
 
 ## Using it
 
-Press **F3** in game to switch modes. A voice says which one is active.
+- Press **F3** in game to toggle between **Spatial** (Hybrid) and **Vanilla** for A/B comparison.
+- Press **F7** in game to toggle **Spatial only** (mutes the 5.1 bed so you only hear sounds rendered in Atmos) and **Full mix**.
 
-| Mode | What you get |
-|---|---|
-| **Hybrid** (default) | Point sources (voices, footsteps, weapons, creatures) as exact Atmos objects; wide sounds in the 7.1.4 bed. Best on headphones so far |
-| Bed | Everything panned by its true direction across a virtual 7.1.4 speaker layout (4 overhead) |
-| Objects | Every sound as its own Atmos object. Meant for real speaker systems |
-| Vanilla | The game's original mix, for comparison |
-
-All tuning settings are listed, with what they do, at the top of `play-totk-spatial.bat`. The
-main ones:
+A voice announces each toggle.
 
 | Setting | Default | Effect |
 |---|---|---|
-| `EDEN_SPATIAL_RENDER` | `hybrid` | Starting mode: `hybrid`, `bed` or `objects` |
+| `EDEN_SPATIAL_RENDER` | `hybrid` | `hybrid` (point sources & localized stereo as Atmos objects, multi-point & wide sounds in the 7.1.4 bed), `bed`, or `objects` |
 | `EDEN_SPATIAL_HEIGHT_CROSSOVER` | `30` | Degrees above you at which a sound is fully overhead. Lower = more height |
-| `EDEN_SPATIAL_DECORRELATION` | `0.55` | Spaciousness of big sounds such as waterfalls and rivers (0 to 0.7) |
-| `EDEN_SPATIAL_REAR_WIDTH` | `0.25` | Keeps sounds behind you apart (0 = exact directions) |
+| `EDEN_SPATIAL_SURROUND_BACK` | `0.30` | Power share of the 5.1 bed's ±110° surrounds placed onto 7.1 BackLeft/BackRight (0 = sides only) |
+| `EDEN_SPATIAL_REAR_WIDTH` | `0.25` | Widens rear directions slightly on headphones (use 0 on real speakers) |
 | `EDEN_SPATIAL_OBJECT_DB` | `0` | Volume trim for positioned sounds, in dB |
-| `EDEN_SPATIAL_REAR_EQ` | `6` | Brightens sounds behind you on headphones (use 0 on speakers) |
+| `EDEN_SPATIAL_REAR_EQ` | `3` | Gentle brightness lift for sounds behind you on headphones (use 0 on speakers) |
+
+All tuning settings are documented at the top of `play-totk-spatial.bat`.
 
 ## How it works
 
@@ -84,21 +79,20 @@ More detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - [x] Hooks for TotK 1.0.0 and 1.1.0; nearly all 3D sounds positioned
 - [x] Camera as the listener, full orientation and height
 - [x] Reverb and effects preserved, loudness matched to the original mix
-- [x] Multi-emitter sounds (waterfalls, rivers) as separate sources
-- [x] Hybrid, bed and objects render modes, switchable in game with F3
+- [x] Mid/Side stereo 3D decoding into paired L/R Atmos objects and 7.1.4 bed
+- [x] Multi-emitter sounds (twin waterfalls, rivers) rendered cleanly with flat pure-delay decorrelation
+- [x] Hybrid Atmos renderer as default, with live **F3** (Spatial/Vanilla) and **F7** (mute 5.1 bed) toggles
 - [x] Smooth panning while moving; low added latency
-- [x] Ambience whose emitters the game re-picks (grass, leaves) kept steady using the game's
-      own spread
+- [x] 32-bin terrain/foliage field ambience (grass, leaves, wind) kept grounded and steady in the 5.1 bed
+- [x] Constant-power 5.1 → 7.1 geometric surround mapping so bed reverb and ambience engage BackLeft/BackRight
 - [x] Tuning settings in the launcher
 
 ### Next
 
-- [ ] Grass and leaves ambience: still sits slightly above and around you
 - [ ] Polish overhead sounds on headphones
-- [ ] Keep two sources behind you (waterfalls) apart without bending directions
-- [ ] Test on real 7.1.4 speaker systems (objects and hybrid modes)
+- [ ] Test on real 7.1.4 / 5.1.2 speaker systems (with Headphones vs. Speakers presets)
 - [ ] Test DTS:X
-- [ ] A settings file instead of launcher variables, with headphone defaults
+- [ ] A settings file instead of launcher variables, with headphone and speaker presets
 - [ ] Prebuilt release and a simpler install
 
 ### Later experiments

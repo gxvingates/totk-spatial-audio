@@ -929,20 +929,22 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
                                 j.repick);
             LOG_INFO(Kernel_SVC, "TotK spatial bins sound={:#x}{}", sound, line);
         }
-        // Stereo / multichannel 3D sounds (channels >= 2): TotK splits stereo recordings (rivers,
-        // waterfalls, wide ambience) into two mono voices using Mid/Side (+g / -g) matrixing.
-        // Turning them into independent mono objects strips the phase inversion and causes heavy
-        // phasing and stereo cancellation. Leave them in TotK's native 5.1 bed.
-        if (channels >= 2) {
+        static const bool stereo_on = [] {
+            const char* v = std::getenv("EDEN_SPATIAL_STEREO");
+            return !v || v[0] != '0'; // on by default: decode Mid/Side stereo into paired L/R Atmos
+        }();
+        // Multichannel (> 2 ch) or disabled stereo stays in TotK's native 5.1 bed.
+        // 2-channel stereo sounds (rivers, waterfalls, fires, shrines) are decoded back to clean
+        // L/R in ObjectBus::EndFrame and placed as a true 3D stereo pair (zero all-pass phasing).
+        if (channels > 2 || (channels == 2 && !stereo_on)) {
             hand_back = true;
             ++g_stats.stereo_kept;
         }
-        // Wide ground-level area sounds (e.g. a river spanning 9+ bins across the horizon with no
-        // overhead height): TotK's 64-bin panner already renders all bins smoothly with real
-        // per-bin spread and full coherent loudness; splitting into a few discrete lobes makes the
-        // river break into separate points. Overhead wide sounds (el >= 10 deg, tall waterfalls)
-        // still stay in our 7.1.4 spatial pipeline for true height.
-        if (!hand_back && field_ambience_on && placement.wide) {
+        // Wide ground-level MONO area sounds (e.g. a mono river layer spanning 9+ bins across the
+        // horizon with no overhead height): TotK's 64-bin panner renders them seamlessly without
+        // discrete lobe gaps. Wide STEREO sounds (channels == 2) and overhead wide sounds
+        // (el >= 10 deg, tall waterfalls) stay in our spatial pipeline.
+        if (!hand_back && channels == 1 && field_ambience_on && placement.wide) {
             f32 max_el = -90.0f;
             if (best.n > 0) {
                 for (u32 k = 0; k < best.n; ++k) {
@@ -1141,36 +1143,85 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
         }
     }
     auto& bus = AudioCore::Spatial::ObjectBus::Get();
+    std::array<u32, 8> ch_nodes{};
+    u32 ch_count = 0;
     for (u32 c = 0; c < channels && c < 8 && node != 0; ++c) {
         const u64 chobj = node - static_cast<s64>(delta);
         const u64 vinfo = mem.Read64(chobj + L.channel_voicetype);
         if (vinfo != 0) {
-            const u32 node_id = mem.Read32(vinfo + L.voiceinfo_node_id);
-            u32 serial;
-            {
-                std::scoped_lock lk{g_points_mutex};
-                auto& owner = g_owner[node_id];
-                auto& s = g_serials[node_id];
-                if (owner != sound) {
-                    owner = sound;
-                    ++s;
-                }
-                serial = s;
-            }
-            {
-                std::scoped_lock lk{g_points_mutex};
-                ++g_stats.voices;
-            }
-            if (hand_back) {
-                // Not placed at all: the voice plays exactly as in vanilla.
-                bus.ClearPlacement(node_id);
-            } else {
-                auto voice_placement = placement;
-                voice_placement.serial = serial;
-                bus.SetPlacement(node_id, voice_placement);
-            }
+            ch_nodes[ch_count++] = mem.Read32(vinfo + L.voiceinfo_node_id);
         }
         node = mem.Read64(node + 8);
+    }
+    const auto rotate_y = [](const AudioCore::Spatial::Position& p, f32 rad) {
+        const f32 c = std::cos(rad), s = std::sin(rad);
+        return AudioCore::Spatial::Position{p[0] * c - p[2] * s, p[1], p[0] * s + p[2] * c};
+    };
+    const bool stereo_pair = !hand_back && channels == 2 && ch_count == 2;
+    AudioCore::Spatial::Position stereo_pos_l = best.local;
+    AudioCore::Spatial::Position stereo_pos_r = best.local;
+    if (stereo_pair) {
+        if (built_arc && placement.count >= 2) {
+            // Left half of the unwrapped 64-bin arc -> L; right half -> R.
+            const u32 half = placement.count / 2;
+            const auto blend_pts = [&](u32 a, u32 b) {
+                AudioCore::Spatial::Position acc{};
+                f32 wsum = 0.0f;
+                for (u32 k = a; k < b; ++k) {
+                    const f32 w = std::max(placement.weights[k], 1e-4f);
+                    acc[0] += placement.points[k][0] * w;
+                    acc[1] += placement.points[k][1] * w;
+                    acc[2] += placement.points[k][2] * w;
+                    wsum += w;
+                }
+                if (wsum > 0.0f) {
+                    acc[0] /= wsum;
+                    acc[1] /= wsum;
+                    acc[2] /= wsum;
+                }
+                return acc;
+            };
+            stereo_pos_l = blend_pts(0, half);
+            stereo_pos_r = blend_pts(half, placement.count);
+        } else {
+            // Spread L and R symmetrically around the emitter's direction at its exact elevation:
+            // +/-15 deg at distance, widening smoothly to +/-35 deg up close.
+            const f32 half_deg = std::clamp(35.0f - best.distance * 1.0f, 15.0f, 35.0f);
+            const f32 half_rad = half_deg * (3.14159265f / 180.0f);
+            stereo_pos_l = rotate_y(best.local, -half_rad);
+            stereo_pos_r = rotate_y(best.local, +half_rad);
+        }
+    }
+    for (u32 c = 0; c < ch_count; ++c) {
+        const u32 node_id = ch_nodes[c];
+        u32 serial;
+        {
+            std::scoped_lock lk{g_points_mutex};
+            auto& owner = g_owner[node_id];
+            auto& s = g_serials[node_id];
+            if (owner != sound) {
+                owner = sound;
+                ++s;
+            }
+            serial = s;
+            ++g_stats.voices;
+        }
+        if (hand_back) {
+            // Not placed at all: the voice plays exactly as in vanilla.
+            bus.ClearPlacement(node_id);
+        } else if (stereo_pair) {
+            auto voice_placement = placement;
+            voice_placement.serial = serial;
+            voice_placement.count = 1;
+            voice_placement.position = c == 0 ? stereo_pos_l : stereo_pos_r;
+            voice_placement.stereo_role = c == 0 ? 1 : 2;
+            voice_placement.stereo_partner = ch_nodes[1 - c];
+            bus.SetPlacement(node_id, voice_placement);
+        } else {
+            auto voice_placement = placement;
+            voice_placement.serial = serial;
+            bus.SetPlacement(node_id, voice_placement);
+        }
     }
 }
 

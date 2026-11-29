@@ -34,6 +34,10 @@ struct Placement {
     f32 object_share{1.0f};
     f32 bed_share{0.0f};
     bool wide{false};
+    /// Stereo pair metadata for 2-channel 3D sounds (0 = mono, 1 = primary/L, 2 = secondary/R).
+    /// When the secondary channel uses Mid/Side (-g) matrixing, ObjectBus decodes L/R in EndFrame.
+    u8 stereo_role{0};
+    u32 stereo_partner{0};
     /// Filled by the bus from the game's own 5.1 pan of this voice (see SetVanillaPan).
     f32 vanilla_spread{0.0f};
     /// 0..1: how much the game re-picks this sound's emitter points every update (set by the
@@ -113,6 +117,7 @@ public:
 private:
     struct Entry {
         u64 key;
+        u32 voice_id;
         Placement placement;
         std::vector<f32> samples;
     };
@@ -144,6 +149,8 @@ private:
     std::atomic<u64> placed_multi{};
     std::atomic<u64> sends_dry{};
     std::atomic<u64> sends_wet{};
+    u64 stereo_pairs{};
+    u64 stereo_mid_side{};
     std::atomic<bool> enabled{true};
     std::atomic<int> toggle_cue{0};
     std::atomic<int> cycle_requests{0};
