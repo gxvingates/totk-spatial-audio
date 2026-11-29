@@ -28,10 +28,12 @@ struct Placement {
     std::array<Position, MaxPlacementPoints> points{};
     std::array<f32, MaxPlacementPoints> weights{};
     u32 count{0};
-    /// Width handling: the object carries object_share of the amplitude and TotK's own 5.1 pan
-    /// keeps bed_share (object_share^2 + bed_share^2 = 1). Point sources: 1 / 0.
+    /// Width handling: wide area/river/waterfall sounds route to the 7.1.4 bed in hybrid mode
+    /// while staying 100% in the spatial stream (bed_share = 0 avoids 25 ms comb-filtering with
+    /// the dry bed). Rear spread can still set bed_share > 0 if explicitly requested.
     f32 object_share{1.0f};
     f32 bed_share{0.0f};
+    bool wide{false};
     /// Filled by the bus from the game's own 5.1 pan of this voice (see SetVanillaPan).
     f32 vanilla_spread{0.0f};
     /// 0..1: how much the game re-picks this sound's emitter points every update (set by the
@@ -130,7 +132,11 @@ private:
     std::unordered_map<u32, f32> gains;
     struct VanillaPan {
         f32 spread{0.0f};
+        f32 coherence_boost{1.0f};
+        f32 n_eff{1.0f};
+        bool mid_side{false};
         std::array<f32, 5> shape{};
+        std::array<f32, 6> raw_vols{};
         bool fresh{true};
     };
     std::unordered_map<u32, VanillaPan> vanilla_pans;

@@ -157,17 +157,17 @@ public:
         for (u32 i = 0; i < 3; ++i) {
             stages[i].buf.assign(std::max<u32>(d[i], 1), 0.0f);
         }
-        active = gain > 0.0f;
+        active = this->gain > 0.0f;
     }
     explicit Decorrelator(u32 copy, f32 gain) : gain{gain} {
-        // Short, mutually prime delays (~0.5-3 ms at 48 kHz): enough to decorrelate copies
-        // without the metallic ringing longer all-pass delays add to noise-like sounds.
+        // Short, mutually prime delays (~0.5-3 ms at 48 kHz) for discrete multi-point object
+        // copies so identical audio from distinct directions stops comb-filtering.
         static constexpr std::array<std::array<u32, 3>, 4> delays{{
             {0, 0, 0}, {23, 61, 131}, {29, 71, 109}, {37, 53, 97}}};
         for (u32 i = 0; i < 3; ++i) {
             stages[i].buf.assign(std::max<u32>(delays[copy & 3][i], 1), 0.0f);
         }
-        active = (copy & 3) != 0 && gain > 0.0f;
+        active = (copy & 3) != 0 && this->gain > 0.0f;
     }
 
     void Process(f32* data, u32 frames) {
@@ -521,10 +521,10 @@ private:
             if (++heartbeat >= 1000) {
                 heartbeat = 0;
                 LOG_INFO(Audio_Sink,
-                         "Spatial: '{}' passes={} paused={} queued={} objects={} "
+                         "Spatial: '{}' passes={} paused={} queued={} objects={} bed_sounds={} "
                          "wait_timeouts={} last_frames={}",
                          name, passes, paused.load(), GetQueueSize(), objects.size(),
-                         wait_timeouts, frames);
+                         last_bed_sounds, wait_timeouts, frames);
             }
         }
 
@@ -804,6 +804,7 @@ private:
         // Bed mode: every positioned sound is panned by its true direction (elevation included)
         // across the 7.1.4 static channels instead of becoming a dynamic object. The endpoint
         // renders those channels like any speaker bed (smooth headphone virtualisation).
+        last_bed_sounds = 0;
         if (bed_mode || hybrid_mode) {
             // Multi-emitter sounds are rendered as one smoothed directional distribution (see
             // RenderDistributions), the way TotK's own angular bins treat them.
@@ -812,6 +813,7 @@ private:
                 if (hybrid_mode && !p.diffuse) {
                     continue;
                 }
+                ++last_bed_sounds;
                 if (p.multipoint) {
                     const u64 base = p.key & ~(3ull << 60);
                     auto& d = dist_now[base];
@@ -921,9 +923,9 @@ private:
     /// the whirl, and without collapsing to a phantom centre.
     void RenderDistributions(u32 frames) {
         static constexpr std::array<std::array<u32, 3>, OverflowSpeakers.size()> delays{{
-            {23, 61, 131}, {29, 71, 109}, {37, 53, 97}, {41, 67, 113}, {43, 79, 103},
-            {47, 83, 127}, {31, 59, 107}, {19, 73, 137}, {17, 89, 101}, {13, 47, 139},
-            {11, 97, 149}}};
+            {7, 17, 31}, {11, 19, 37}, {13, 23, 41}, {5, 29, 43}, {7, 31, 47},
+            {11, 23, 53}, {13, 19, 47}, {5, 17, 37}, {7, 23, 43}, {11, 29, 41},
+            {13, 31, 53}}};
         for (auto& [base, now] : dist_now) {
             auto [it, fresh] = dist_state.try_emplace(base);
             auto& st = it->second;
@@ -952,12 +954,12 @@ private:
                 if (g < 1e-5f && g0 < 1e-5f) {
                     continue;
                 }
-                scratch_mono.assign(src.begin(), src.begin() + frames);
-                st.decor[i].Process(scratch_mono.data(), frames);
+                // Coherent speaker mixing avoids comb-filter phasing on wide broadband sounds
+                // (waterfalls, rivers) while keeping smooth panning across the 7.1.4 bed.
                 f32* mix = &overflow_mix[i * frames];
                 const f32 step = (g - g0) * inv;
                 for (u32 n = 0; n < frames; ++n) {
-                    mix[n] += (g0 + step * static_cast<f32>(n + 1)) * scratch_mono[n];
+                    mix[n] += (g0 + step * static_cast<f32>(n + 1)) * src[n];
                 }
             }
         }
@@ -1182,6 +1184,7 @@ private:
     f32 vanilla_spread{1.0f};
     u64 passes{};
     u32 heartbeat{};
+    u32 last_bed_sounds{};
     u64 wait_timeouts{};
     bool owns_objects;
     std::jthread worker;

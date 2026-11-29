@@ -177,7 +177,7 @@ std::unordered_map<u32, u64> g_owner;    // node id -> sound object last seen on
 // Diagnostics, logged every few seconds.
 struct Stats {
     u64 points{}, listener2{}, fallback{}, followed{}, follow_far{}, follow_seen{}, misses{}, sounds{},
-        multipoint{}, wide{},
+        multipoint{}, wide{}, b32_single{}, b32_field{}, b64_multi{}, stereo_kept{}, wide_ground{},
         with_3d{}, with_entries{}, with_point{}, with_voice{}, voices{};
     f64 follow_dist_sum{};
     u64 sound_types[4]{};
@@ -194,6 +194,7 @@ struct JumpWatch {
     f32 distance{}, width{-1.0f};
     bool fallback{};
     bool vanilla{};            // left to the game's own mix for the rest of the sound's life
+    bool field_ambience{};     // 32-bin multi-emitter terrain/foliage wash: keep TotK's native 5.1 pan
     std::array<std::array<f32, 3>, AudioCore::Spatial::MaxPlacementPoints> prev_world{};
     u32 prev_n{};
     f32 repick{};              // 0 = emitters fixed in the world .. 1 = re-picked every update
@@ -213,13 +214,16 @@ void MaybeLogStats() {
     if (g_stats.last != Clock::time_point{}) {
         LOG_INFO(Kernel_SVC,
                  "TotK spatial 5s: point-hooks={} listener2-hooks={} fallback-positioned={} (via +0x168: {}, "
-                 "too-far: {}, avg-dist {:.1f}m) multi-point={} wide={} sound-hooks={} 3d={} entries={} positioned={} "
-                 "voiced={} voices-tagged={} tracked-entries={}",
+                 "too-far: {}, avg-dist {:.1f}m) multi-point={} wide={} b32-single={} b32-field={} b64-multi={} "
+                 "stereo-kept={} wide-ground={} sound-hooks={} 3d={} entries={} positioned={} voiced={} "
+                 "voices-tagged={} tracked-entries={}",
                  g_stats.points, g_stats.listener2, g_stats.fallback, g_stats.followed,
                  g_stats.follow_far,
                  g_stats.follow_seen ? g_stats.follow_dist_sum / g_stats.follow_seen : 0.0,
-                 g_stats.multipoint, g_stats.wide, g_stats.sounds, g_stats.with_3d, g_stats.with_entries,
-                 g_stats.with_point, g_stats.with_voice, g_stats.voices, g_points.size());
+                 g_stats.multipoint, g_stats.wide, g_stats.b32_single, g_stats.b32_field,
+                 g_stats.b64_multi, g_stats.stereo_kept, g_stats.wide_ground, g_stats.sounds,
+                 g_stats.with_3d, g_stats.with_entries, g_stats.with_point, g_stats.with_voice,
+                 g_stats.voices, g_points.size());
     }
     g_stats = Stats{};
     g_stats.last = now;
@@ -303,9 +307,10 @@ void HookPoint(Core::System& system, const Layout& L, ThreadContext& ctx) {
     ++g_stats.points;
     MaybeLogStats();
     auto& p = g_points[entry];
-    // Several emitter points can feed one entry (area sounds, paired waterfalls). Start a fresh
-    // set each update, track the nearest, and keep every distinct point.
-    if (now - p.time > std::chrono::milliseconds(20)) {
+    // Several emitter points can feed one entry (area sounds, paired waterfalls) in one tight
+    // loop (~<1 ms). Start a fresh set each 60 Hz frame (~16.7 ms) so consecutive frames never
+    // merge camera-rotated duplicates of the same emitter.
+    if (now - p.time > std::chrono::milliseconds(5)) {
         p = Point{};
         p.local = local;
         p.distance = dist;
@@ -409,7 +414,7 @@ void HookListener2(Core::System& system, const Listener2Site& S, ThreadContext& 
         return;
     }
     auto& p = g_points[entry];
-    if (now - p.time > std::chrono::milliseconds(20)) {
+    if (now - p.time > std::chrono::milliseconds(5)) {
         p = Point{};
         p.local = local;
         p.distance = dist;
@@ -730,19 +735,21 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
         .priority = 1.0f / (1.0f + best.distance),
     };
     f32 width_seen = -1.0f;
+    u32 best_bins = 0;
+    u64 best_mask = 0;
     // Angular width from TotK's own bins: entry+1 = bin count (power of two), entry+0x28 = mask
-    // of occupied bins. Narrow sounds stay pure objects; wide ones keep part of TotK's 5.1 pan.
+    // of occupied bins. Wide sounds route to the 7.1.4 bed in hybrid mode without splitting
+    // energy into TotK's dry bed (which caused 25 ms comb-filtering against the spatial stream).
     if (best_entry != 0) {
         const u32 bins = mem.Read8(best_entry + 1);
+        best_bins = bins;
         if (bins != 0 && bins <= 64 && (bins & (bins - 1)) == 0) {
             const u64 mask = mem.Read64(best_entry + 0x28);
+            best_mask = mask;
             const f32 width = static_cast<f32>(std::popcount(mask)) / static_cast<f32>(bins);
-            const f32 t = std::clamp((width - 0.125f) / (0.5f - 0.125f), 0.0f, 1.0f);
             width_seen = width;
-            placement.object_share = 1.0f - 0.4f * t;
-            placement.bed_share =
-                std::sqrt(std::max(0.0f, 1.0f - placement.object_share * placement.object_share));
-            if (t > 0.0f) {
+            if (width > 0.125f) {
+                placement.wide = true;
                 std::scoped_lock lk{g_points_mutex};
                 ++g_stats.wide;
             }
@@ -776,6 +783,10 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
         static const bool handback_on = [] {
             const char* v = std::getenv("EDEN_SPATIAL_HANDBACK");
             return v && v[0] == '1'; // off by default: behaviour-based guessing misfires
+        }();
+        static const bool field_ambience_on = [] {
+            const char* v = std::getenv("EDEN_SPATIAL_FIELD_AMBIENCE");
+            return !v || v[0] != '0'; // on by default: keep 32-bin terrain/foliage washes in 5.1 bed
         }();
         const auto now = Clock::now();
         std::scoped_lock lk{g_points_mutex};
@@ -873,6 +884,21 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
                 j.reason = "surround";
             }
         }
+        // TotK uses 32 angular bins (bins == 32) for terrain/foliage field washes (grass, leaves,
+        // ambient wind) whose probe points shift across cells as you walk, and 64 bins for
+        // discrete world emitters (waterfalls, rivers, birds, crickets, torches). Leaving 32-bin
+        // multi-emitter field washes in TotK's native 5.1 pan avoids both swirling and diffuse
+        // overhead coloration while keeping every discrete sound in full 3D.
+        if (best_bins == 32) {
+            if (best.n >= 2) {
+                j.field_ambience = true;
+                ++g_stats.b32_field;
+            } else {
+                ++g_stats.b32_single;
+            }
+        } else if (best_bins == 64 && best.n >= 2) {
+            ++g_stats.b64_multi;
+        }
         // Bin study: log TotK's per-entry angular bins next to the emitter points for
         // multi-emitter sounds, ~2x per second each, to learn how the game spreads them.
         if (best.n >= 3 && now - j.bins_logged > std::chrono::milliseconds(500) &&
@@ -885,8 +911,9 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
                 if (e == 0 || (mem.Read8(e) & 1) == 0) {
                     continue;
                 }
-                line += std::format(" e{}[l{} b{} m{:016x} d{:.1f}]", i, mem.Read8(e + 2),
-                                    mem.Read8(e + 1), mem.Read64(e + 0x28), ReadF32(mem, e + 8));
+                line += std::format(" e{}[l{} b{} m{:016x} d{:.1f} ms{:.2f}]", i, mem.Read8(e + 2),
+                                    mem.Read8(e + 1), mem.Read64(e + 0x28), ReadF32(mem, e + 8),
+                                    ReadF32(mem, e + 0x1c));
             }
             line += " pts";
             for (u32 k = 0; k < best.n; ++k) {
@@ -902,7 +929,39 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
                                 j.repick);
             LOG_INFO(Kernel_SVC, "TotK spatial bins sound={:#x}{}", sound, line);
         }
-        if (handback_on && j.vanilla) {
+        // Stereo / multichannel 3D sounds (channels >= 2): TotK splits stereo recordings (rivers,
+        // waterfalls, wide ambience) into two mono voices using Mid/Side (+g / -g) matrixing.
+        // Turning them into independent mono objects strips the phase inversion and causes heavy
+        // phasing and stereo cancellation. Leave them in TotK's native 5.1 bed.
+        if (channels >= 2) {
+            hand_back = true;
+            ++g_stats.stereo_kept;
+        }
+        // Wide ground-level area sounds (e.g. a river spanning 9+ bins across the horizon with no
+        // overhead height): TotK's 64-bin panner already renders all bins smoothly with real
+        // per-bin spread and full coherent loudness; splitting into a few discrete lobes makes the
+        // river break into separate points. Overhead wide sounds (el >= 10 deg, tall waterfalls)
+        // still stay in our 7.1.4 spatial pipeline for true height.
+        if (!hand_back && field_ambience_on && placement.wide) {
+            f32 max_el = -90.0f;
+            if (best.n > 0) {
+                for (u32 k = 0; k < best.n; ++k) {
+                    const auto& pt = best.pts[k];
+                    const f32 hz = std::sqrt(pt[0] * pt[0] + pt[2] * pt[2]);
+                    const f32 el_deg = std::atan2(pt[1], std::max(hz, 1e-4f)) * 57.2958f;
+                    max_el = std::max(max_el, el_deg);
+                }
+            } else {
+                const auto& pt = best.local;
+                const f32 hz = std::sqrt(pt[0] * pt[0] + pt[2] * pt[2]);
+                max_el = std::atan2(pt[1], std::max(hz, 1e-4f)) * 57.2958f;
+            }
+            if (max_el < 10.0f) {
+                hand_back = true;
+                ++g_stats.wide_ground;
+            }
+        }
+        if ((field_ambience_on && j.field_ambience) || (handback_on && j.vanilla)) {
             hand_back = true;
             ++j.handed_back;
         }
@@ -930,7 +989,140 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
             }
         }
     }
-    if (best.n > 1) {
+    // Full-arc lobe synthesis for extended 64-bin sources (rivers, wide waterfalls):
+    // HookPoint only retains the 4 nearest emitter points, which on a river bank all bunch into
+    // one direction and drop the rest of the river stretching past you. TotK's entry+0x28 mask
+    // and per-bin attenuation gains (+0x30) + distances (+0x34) hold EVERY occupied direction.
+    // Partition the full occupied angular arc into up to 4 lobes so all modes hear the whole river.
+    bool built_arc = false;
+    if (!hand_back && best_entry != 0 && best_bins == 64 && best_mask != 0) {
+        const u32 occ = static_cast<u32>(std::popcount(best_mask));
+        if (occ > best.n && occ >= 4) {
+            struct BinInfo {
+                u32 idx;
+                f32 gain;
+                f32 dist;
+            };
+            std::vector<BinInfo> bins_list;
+            bins_list.reserve(occ);
+            for (u32 b = 0; b < 64; ++b) {
+                if (((best_mask >> b) & 1ull) == 0) {
+                    continue;
+                }
+                f32 bd = ReadF32(mem, best_entry + 0x34 + 8ull * b);
+                if (!std::isfinite(bd) || bd < 0.1f || bd > 5000.0f) {
+                    bd = std::max(best.distance, 1.0f);
+                }
+                f32 bg = ReadF32(mem, best_entry + 0x30 + 8ull * b);
+                if (!std::isfinite(bg) || bg <= 1e-6f) {
+                    bg = 1.0f / std::max(bd, 1.0f);
+                }
+                bins_list.push_back({b, bg, bd});
+            }
+            if (bins_list.size() >= 4) {
+                // Find the largest empty gap around the 64-bin ring so the occupied bins unwrap
+                // into a single contiguous arc without wrapping artifacts.
+                u32 max_gap = 0;
+                std::size_t gap_after = 0;
+                const std::size_t m = bins_list.size();
+                for (std::size_t i = 0; i < m; ++i) {
+                    const u32 cur = bins_list[i].idx;
+                    const u32 nxt = bins_list[(i + 1) % m].idx;
+                    const u32 gap = (nxt + 64 - cur) % 64;
+                    if (gap > max_gap) {
+                        max_gap = gap;
+                        gap_after = i;
+                    }
+                }
+                const std::size_t start = (gap_after + 1) % m;
+                const u32 u0 = bins_list[start].idx;
+                std::vector<u32> unwrapped(m);
+                for (std::size_t k = 0; k < m; ++k) {
+                    const u32 idx = bins_list[(start + k) % m].idx;
+                    unwrapped[k] = idx >= u0 ? idx : idx + 64;
+                }
+                const u32 span = std::max<u32>(unwrapped.back() - unwrapped.front(), 1);
+                if (span >= 10) {
+                    placement.wide = true; // >= 56 deg arc: wide area/river source
+                }
+                // Average elevation from HookPoint points (and per-point az/el for matching).
+                constexpr f32 two_pi = 6.28318530718f;
+                f32 avg_el = 0.0f;
+                std::array<f32, AudioCore::Spatial::MaxPlacementPoints> pt_az{};
+                std::array<f32, AudioCore::Spatial::MaxPlacementPoints> pt_el{};
+                for (u32 k = 0; k < best.n; ++k) {
+                    const auto& pt = best.pts[k];
+                    const f32 hz = std::sqrt(pt[0] * pt[0] + pt[2] * pt[2]);
+                    pt_az[k] = std::atan2(pt[0], -pt[2]);
+                    pt_el[k] = std::atan2(pt[1], std::max(hz, 1e-4f));
+                    avg_el += pt_el[k];
+                }
+                if (best.n > 0) {
+                    avg_el /= static_cast<f32>(best.n);
+                }
+                // Partition the full occupied arc into up to 4 angular sectors.
+                struct Sector {
+                    f32 sum_u{};
+                    f32 sum_w{};
+                    f32 max_g{};
+                    f32 min_d{1e9f};
+                    bool used{false};
+                };
+                std::array<Sector, AudioCore::Spatial::MaxPlacementPoints> sectors{};
+                for (std::size_t k = 0; k < m; ++k) {
+                    const auto& bi = bins_list[(start + k) % m];
+                    const u32 rel = unwrapped[k] - unwrapped.front();
+                    const u32 s = std::min<u32>(
+                        AudioCore::Spatial::MaxPlacementPoints - 1,
+                        (rel * AudioCore::Spatial::MaxPlacementPoints) / (span + 1));
+                    auto& sec = sectors[s];
+                    sec.sum_u += bi.gain * static_cast<f32>(unwrapped[k]);
+                    sec.sum_w += bi.gain;
+                    sec.max_g = std::max(sec.max_g, bi.gain);
+                    sec.min_d = std::min(sec.min_d, bi.dist);
+                    sec.used = true;
+                }
+                u32 out_n = 0;
+                f32 norm = 0.0f;
+                for (u32 s = 0; s < AudioCore::Spatial::MaxPlacementPoints; ++s) {
+                    const auto& sec = sectors[s];
+                    if (!sec.used || sec.sum_w <= 0.0f) {
+                        continue;
+                    }
+                    const f32 u_mid = sec.sum_u / sec.sum_w;
+                    const f32 az = u_mid * (two_pi / 64.0f);
+                    // Use the nearest HookPoint elevation within 30 deg if available, else avg_el.
+                    f32 el = avg_el;
+                    f32 best_da = 0.5236f; // 30 deg
+                    for (u32 k = 0; k < best.n; ++k) {
+                        f32 da = std::fmod(az - pt_az[k] + 3.14159265f * 3.0f, two_pi) - 3.14159265f;
+                        if (std::abs(da) < best_da) {
+                            best_da = std::abs(da);
+                            el = pt_el[k];
+                        }
+                    }
+                    const f32 d = std::max(sec.min_d, 1.0f);
+                    const f32 ce = std::cos(el);
+                    placement.points[out_n] = {d * ce * std::sin(az), d * std::sin(el),
+                                               -d * ce * std::cos(az)};
+                    placement.weights[out_n] = sec.max_g;
+                    norm += sec.max_g * sec.max_g;
+                    ++out_n;
+                }
+                if (out_n > 1 && norm > 0.0f) {
+                    norm = std::sqrt(norm);
+                    for (u32 k = 0; k < out_n; ++k) {
+                        placement.weights[k] /= norm;
+                    }
+                    placement.count = out_n;
+                    built_arc = true;
+                    std::scoped_lock lk{g_points_mutex};
+                    ++g_stats.multipoint;
+                }
+            }
+        }
+    }
+    if (!built_arc && best.n > 1) {
         f32 norm{0.0f};
         for (u32 k = 0; k < best.n; ++k) {
             const f32 w = 1.0f / std::max(best.pts_dist[k], 1.0f);

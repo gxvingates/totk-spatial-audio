@@ -129,6 +129,19 @@ void ObjectBus::SetVanillaPan(u32 voice_id, std::span<const f32> v, u32 count) {
     if (total < 1e-10f) {
         return;
     }
+    // Effective number of coherent speakers driven by TotK's 5.1 pan: 1..2 for point sources,
+    // 3..5 for wide multi-bin sounds (rivers, large waterfalls). Coherent 5.1 speakers sum
+    // partially in amplitude on headphones, whereas decorrelated spatial rendering sums in
+    // power; boost only wide sounds (n_eff > 2) to match vanilla loudness.
+    f32 l1 = 0.0f;
+    if (count >= 6 && v.size() >= 6) {
+        l1 = std::abs(v[0]) + std::abs(v[1]) + std::abs(v[2]) + std::abs(v[4]) + std::abs(v[5]);
+    } else if (count == 2 && v.size() >= 2) {
+        l1 = std::abs(v[0]) + std::abs(v[1]);
+    }
+    const f32 n_eff = (l1 * l1) / total;
+    const f32 target_boost =
+        n_eff > 2.0f ? std::min(std::pow(n_eff / 2.0f, 0.4f), 1.6f) : 1.0f;
     constexpr f32 rad = 3.14159265f / 180.0f;
     f32 sx = 0.0f, sz = 0.0f;
     for (std::size_t i = 0; i < p.size(); ++i) {
@@ -162,13 +175,26 @@ void ObjectBus::SetVanillaPan(u32 voice_id, std::span<const f32> v, u32 count) {
     }
     std::unique_lock lk{placement_mutex};
     auto& vp = vanilla_pans[voice_id];
+    vp.n_eff = n_eff;
+    bool has_neg = false;
+    for (std::size_t i = 0; i < 6 && i < v.size(); ++i) {
+        vp.raw_vols[i] = v[i];
+        if (v[i] < -1e-4f) {
+            has_neg = true;
+        }
+    }
+    if (has_neg) {
+        vp.mid_side = true;
+    }
     if (vp.fresh) {
         vp.spread = raw;
+        vp.coherence_boost = target_boost;
         vp.shape = p;
         vp.fresh = false;
     } else {
         // ~100 ms smoothing at the renderer's 5 ms frames.
         vp.spread += (raw - vp.spread) * 0.05f;
+        vp.coherence_boost += (target_boost - vp.coherence_boost) * 0.05f;
         for (std::size_t i = 0; i < p.size(); ++i) {
             vp.shape[i] += (p[i] - vp.shape[i]) * 0.05f;
         }
@@ -194,6 +220,9 @@ bool ObjectBus::IsPlaced(u32 voice_id) const {
         return false;
     }
     std::shared_lock lk{placement_mutex};
+    if (const auto vp = vanilla_pans.find(voice_id); vp != vanilla_pans.end() && vp->second.mid_side) {
+        return false;
+    }
     const auto it = placements.find(voice_id);
     return it != placements.end() &&
            std::chrono::steady_clock::now() - it->second.updated < PlacementTimeout;
@@ -210,11 +239,13 @@ void ObjectBus::Write(u32 voice_id, std::span<const s32> mix_samples) {
         }
         placement = it->second;
         const auto g = gains.find(voice_id);
-        placement.volume = (g != gains.end() ? g->second : 1.0f) * placement.object_share;
+        f32 boost = 1.0f;
         if (const auto vp = vanilla_pans.find(voice_id); vp != vanilla_pans.end()) {
             placement.vanilla_spread = vp->second.spread;
             placement.vanilla_shape = vp->second.shape;
+            boost = vp->second.coherence_boost;
         }
+        placement.volume = (g != gains.end() ? g->second : 1.0f) * placement.object_share * boost;
     }
     Entry entry{
         .key = (static_cast<u64>(placement.serial) << 32) | voice_id,
@@ -246,14 +277,37 @@ void ObjectBus::EndFrame(u32 session_id, u32 sample_count) {
         max_depth = 0;
         dropped_packets = 0;
         u32 sharp = 0, mid = 0, wide = 0;
+        u32 best_wide_id = 0;
+        f32 best_wide_neff = 0.0f;
+        f32 best_wide_gain = 0.0f;
+        f32 best_wide_boost = 1.0f;
+        std::array<f32, 6> best_wide_vols{};
         {
             std::shared_lock lk{placement_mutex};
             for (const auto& [id, vp] : vanilla_pans) {
                 (vp.spread < 0.2f ? sharp : vp.spread < 0.6f ? mid : wide)++;
+                const auto pit = placements.find(id);
+                if (pit != placements.end() && now - pit->second.updated < PlacementTimeout &&
+                    vp.n_eff > best_wide_neff) {
+                    best_wide_neff = vp.n_eff;
+                    best_wide_id = id;
+                    best_wide_boost = vp.coherence_boost;
+                    best_wide_vols = vp.raw_vols;
+                    const auto git = gains.find(id);
+                    best_wide_gain = git != gains.end() ? git->second : 0.0f;
+                }
             }
         }
         LOG_INFO(Audio_Sink, "Spatial bus 5s: TotK pan spread of placed voices: point={} mid={} wide={}",
                  sharp, mid, wide);
+        if (best_wide_id != 0 && best_wide_neff > 1.5f) {
+            LOG_INFO(Audio_Sink,
+                     "Spatial bus 5s: widest active voice id={} gain={:.3f} n_eff={:.2f} boost={:.2f} "
+                     "vols=[{:.2f} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f}]",
+                     best_wide_id, best_wide_gain, best_wide_neff, best_wide_boost,
+                     best_wide_vols[0], best_wide_vols[1], best_wide_vols[2],
+                     best_wide_vols[3], best_wide_vols[4], best_wide_vols[5]);
+        }
     }
     {
         std::scoped_lock lk{queue_mutex};
@@ -310,7 +364,7 @@ void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
                 .volume = placement.volume,
                 .priority = placement.priority,
                 .samples = scratch[key],
-                .diffuse = placement.object_share < 0.99f,
+                .diffuse = placement.wide || placement.object_share < 0.99f,
                 .spread = placement.vanilla_spread,
                 .shape = placement.vanilla_shape,
                 .repicked = placement.repicked,
@@ -328,7 +382,7 @@ void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
                 .volume = placement.volume * placement.weights[k],
                 .priority = placement.priority,
                 .samples = scratch[key],
-                .diffuse = true,
+                .diffuse = placement.wide || placement.object_share < 0.99f,
                 .multipoint = true,
                 .spread = placement.vanilla_spread,
                 .shape = placement.vanilla_shape,
