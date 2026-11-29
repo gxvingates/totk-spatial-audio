@@ -510,10 +510,10 @@ index 184d4e5..0c29131 100644
          Settings::AudioEngine::Null,
 diff --git a/src/audio_core/sink/spatial_sink.cpp b/src/audio_core/sink/spatial_sink.cpp
 new file mode 100644
-index 0000000..3deda14
+index 0000000..c9ca318
 --- /dev/null
 +++ b/src/audio_core/sink/spatial_sink.cpp
-@@ -0,0 +1,1552 @@
+@@ -0,0 +1,1455 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -1380,9 +1380,6 @@ index 0000000..3deda14
 +            std::erase_if(decorrelators, [&](const auto& kv) {
 +                return !smoothed.contains(kv.first) && !objects.contains(kv.first);
 +            });
-+            std::erase_if(canopy_states, [&](const auto& kv) {
-+                return pass_counter - kv.second.pass > 100;
-+            });
 +        }
 +        Spatial::ObjectSource* source = test_source ? test_source.get() : g_object_source.load();
 +        if (!source) {
@@ -1405,19 +1402,27 @@ index 0000000..3deda14
 +                (void)unstable; // spreading unstable sounds evenly sounded boxed in; see the hook
 +                // Wide decoded stereo sounds (rivers, large waterfalls) keep their decoded L/R
 +                // spread in the 7.1.4 bed (with zero all-pass phasing and full overhead lift).
-+                // Discrete single/localized stereo sources stay razor-sharp dynamic objects.
-+                const bool wide_stereo = b.stereo && (b.diffuse || b.spread > 0.2f);
++                // Discrete single/localized stereo sources and overhead Atmos dome sounds
++                // (canopy != 0: rain, thunder, sky wind, trees, 4ch Depths cavern) stay crisp,
++                // zero-delay dynamic Atmos objects for clean spherical HRTF (zero boxiness).
++                const bool wide_stereo =
++                    b.canopy == 0 && b.stereo && (b.diffuse || b.spread > 0.2f);
 +                const f32 game_spread =
-+                    wide_stereo
-+                        ? b.spread
-+                        : b.multipoint
-+                              ? b.spread * std::clamp((b.repicked - 0.2f) / 0.4f, 0.0f, 1.0f)
-+                              : 0.0f;
-+                const f32 spread = std::max(std::clamp((game_spread - 0.1f) / 0.6f, 0.0f, 1.0f) *
-+                                                vanilla_spread,
-+                                            (near_radius > 0.0f && len < near_radius)
-+                                                ? 1.0f - len / near_radius
-+                                                : 0.0f);
++                    b.canopy != 0
++                        ? 0.0f
++                        : wide_stereo
++                              ? b.spread
++                              : b.multipoint
++                                    ? b.spread * std::clamp((b.repicked - 0.2f) / 0.4f, 0.0f, 1.0f)
++                                    : 0.0f;
++                const f32 spread =
++                    b.canopy != 0
++                        ? 0.0f
++                        : std::max(std::clamp((game_spread - 0.1f) / 0.6f, 0.0f, 1.0f) *
++                                       vanilla_spread,
++                                   (near_radius > 0.0f && len < near_radius)
++                                       ? 1.0f - len / near_radius
++                                       : 0.0f);
 +                if (rear_width > 0.0f && len > 1e-3f && pos[2] > 0.0f) {
 +                    // Rear hemisphere: d = degrees off dead-behind, warped d' = 90 (d/90)^k.
 +                    const f32 hz = std::sqrt(pos[0] * pos[0] + pos[2] * pos[2]);
@@ -1438,22 +1443,11 @@ index 0000000..3deda14
 +                }
 +                pending.push_back(Pending{b.key, pos, b.volume, b.priority,
 +                                          {b.samples.begin(), b.samples.begin() + frames},
-+                                          spread, b.diffuse || wide_stereo || spread > 0.3f,
++                                          spread,
++                                          b.canopy == 0 && (b.diffuse || wide_stereo || spread > 0.3f),
 +                                          b.multipoint, b.shape, b.canopy, b.stereo_role});
 +            });
 +        }
-+
-+        // Overhead Atmos canopy sounds (rain, distant thunder, sky wind, tree canopy):
-+        // always routed through the 7.1.4 ceiling + surround canopy renderer with constant-power
-+        // prime pure-delay decorrelation (zero metallic resonance, zero L/R cross-bleed).
-+        last_bed_sounds = 0;
-+        for (const auto& p : pending) {
-+            if (p.canopy != 0) {
-+                ++last_bed_sounds;
-+                RenderCanopy(p, frames);
-+            }
-+        }
-+        std::erase_if(pending, [](const Pending& p) { return p.canopy != 0; });
 +
 +        // Keep already-placed objects stable: they win ties against newcomers.
 +        std::stable_sort(pending.begin(), pending.end(), [&](const Pending& a, const Pending& b) {
@@ -1469,6 +1463,7 @@ index 0000000..3deda14
 +        // Bed mode: every positioned sound is panned by its true direction (elevation included)
 +        // across the 7.1.4 static channels instead of becoming a dynamic object. The endpoint
 +        // renders those channels like any speaker bed (smooth headphone virtualisation).
++        last_bed_sounds = 0;
 +        if (bed_mode || hybrid_mode) {
 +            for (auto& p : pending) {
 +                if (hybrid_mode && !p.diffuse) {
@@ -1580,84 +1575,6 @@ index 0000000..3deda14
 +    void PanToStatics(const Pending& p, u32 frames) {
 +        const auto gains = ComputeGains(p.position, p.spread, p.shape);
 +        MixGains(p, gains, frames);
-+    }
-+
-+    /// Constant-power 7.1.4 overhead canopy renderer for rain, distant thunder, sky wind,
-+    /// and tree canopies. Stereo pairs keep L on left speakers and R on right speakers; front/back
-+    /// and height/ear taps use flat mutually-prime pure delays so the canopy sounds wide, natural,
-+    /// and completely free of comb-filtering or metallic all-pass coloration.
-+    void RenderCanopy(const Pending& p, u32 frames) {
-+        auto [it, fresh] = canopy_states.try_emplace(p.key);
-+        auto& st = it->second;
-+        if (fresh || st.canopy != p.canopy || st.stereo_role != p.stereo_role) {
-+            st.taps.clear();
-+            st.canopy = p.canopy;
-+            st.stereo_role = p.stereo_role;
-+            st.last_vol = 0.0f;
-+            // Overhead power fraction per canopy class (1=Overhead, 2=SkyWind, 3=TreeCanopy, 4=Enveloping)
-+            static constexpr std::array<f32, 5> top_frac{0.0f, 0.70f, 0.55f, 0.65f, 0.35f};
-+            const f32 top_p = top_frac[std::min<u8>(p.canopy, 4)];
-+            const f32 ear_p = 1.0f - top_p;
-+            const auto add_tap = [&](u32 spk, f32 power, std::size_t delay_samples) {
-+                if (power <= 1e-6f) {
-+                    return;
-+                }
-+                CanopyState::Tap tap;
-+                tap.spk = spk;
-+                tap.gain = std::sqrt(power);
-+                if (delay_samples > 0) {
-+                    tap.buf.assign(delay_samples, 0.0f);
-+                }
-+                st.taps.push_back(std::move(tap));
-+            };
-+            // OverflowSpeakers: 0=FL 1=FR 2=FC 3=SL 4=SR 5=BL 6=BR 7=TFL 8=TFR 9=TBL 10=TBR
-+            if (p.stereo_role == 1) {
-+                add_tap(7, 0.50f * top_p, 0);    // TFL (0 ms)
-+                add_tap(9, 0.50f * top_p, 912);  // TBL (19 ms)
-+                add_tap(0, 0.40f * ear_p, 336);  // FL (7 ms)
-+                add_tap(3, 0.35f * ear_p, 624);  // SL (13 ms)
-+                add_tap(5, 0.25f * ear_p, 1392); // BL (29 ms)
-+            } else if (p.stereo_role == 2) {
-+                add_tap(8, 0.50f * top_p, 0);    // TFR (0 ms)
-+                add_tap(10, 0.50f * top_p, 1104);// TBR (23 ms)
-+                add_tap(1, 0.40f * ear_p, 432);  // FR (9 ms)
-+                add_tap(4, 0.35f * ear_p, 816);  // SR (17 ms)
-+                add_tap(6, 0.25f * ear_p, 1488); // BR (31 ms)
-+            } else {
-+                add_tap(7, 0.25f * top_p, 0);    // TFL (0 ms)
-+                add_tap(8, 0.25f * top_p, 528);  // TFR (11 ms)
-+                add_tap(9, 0.25f * top_p, 912);  // TBL (19 ms)
-+                add_tap(10, 0.25f * top_p, 1392);// TBR (29 ms)
-+                add_tap(0, 0.25f * ear_p, 336);  // FL (7 ms)
-+                add_tap(1, 0.25f * ear_p, 816);  // FR (17 ms)
-+                add_tap(3, 0.25f * ear_p, 1104); // SL (23 ms)
-+                add_tap(4, 0.25f * ear_p, 1776); // SR (37 ms)
-+            }
-+        }
-+        const bool resume = !fresh && st.pass + 1 != pass_counter;
-+        st.pass = pass_counter;
-+        const f32 v1 = std::max(p.volume * object_gain, 0.0f);
-+        const f32 v0 = (fresh || resume) ? 0.0f : st.last_vol;
-+        st.last_vol = v1;
-+        const f32 step = (v1 - v0) / static_cast<f32>(std::max<u32>(frames, 1));
-+        for (auto& tap : st.taps) {
-+            f32* mix = &overflow_mix[tap.spk * frames];
-+            if (tap.buf.empty()) {
-+                for (u32 n = 0; n < frames; ++n) {
-+                    const f32 v = (v0 + step * static_cast<f32>(n + 1)) * tap.gain;
-+                    mix[n] += p.samples[n] * v;
-+                }
-+            } else {
-+                const std::size_t d = tap.buf.size();
-+                for (u32 n = 0; n < frames; ++n) {
-+                    const f32 v = (v0 + step * static_cast<f32>(n + 1)) * tap.gain;
-+                    const f32 out = tap.buf[tap.pos];
-+                    tap.buf[tap.pos] = p.samples[n];
-+                    tap.pos = tap.pos + 1 == d ? 0 : tap.pos + 1;
-+                    mix[n] += out * v;
-+                }
-+            }
-+        }
 +    }
 +
 +    /// Smoothed directional distribution of a multi-emitter sound. The emitter points of
@@ -1905,20 +1822,6 @@ index 0000000..3deda14
 +    std::unordered_map<u64, SmoothState> smoothed;
 +    u64 pass_counter{};
 +    std::unordered_map<u64, RearCompensation> rear_eq;
-+    struct CanopyState {
-+        struct Tap {
-+            u32 spk{};
-+            f32 gain{};
-+            std::vector<f32> buf;
-+            std::size_t pos{};
-+        };
-+        std::vector<Tap> taps;
-+        u8 canopy{0};
-+        u8 stereo_role{0};
-+        f32 last_vol{0.0f};
-+        u64 pass{0};
-+    };
-+    std::unordered_map<u64, CanopyState> canopy_states;
 +    CeilingReverb ceiling_reverb;
 +    std::vector<Pending> pending;
 +    std::vector<s16> bed;
@@ -2128,10 +2031,10 @@ index 0000000..c9725b5
 +} // namespace AudioCore::Sink
 diff --git a/src/audio_core/spatial/object_bus.cpp b/src/audio_core/spatial/object_bus.cpp
 new file mode 100644
-index 0000000..48c434b
+index 0000000..d11c4db
 --- /dev/null
 +++ b/src/audio_core/spatial/object_bus.cpp
-@@ -0,0 +1,559 @@
+@@ -0,0 +1,561 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -2645,11 +2548,13 @@ index 0000000..48c434b
 +                .volume = placement.volume,
 +                .priority = placement.priority,
 +                .samples = scratch[key],
-+                .diffuse = placement.canopy != 0 || placement.wide || placement.object_share < 0.99f,
++                // Overhead dome objects (canopy != 0) stay crisp dynamic Atmos objects
++                // (never forced into the static bed).
++                .diffuse = placement.canopy == 0 && (placement.wide || placement.object_share < 0.99f),
 +                .stereo = placement.stereo_role != 0,
 +                .stereo_role = placement.stereo_role,
 +                .canopy = placement.canopy,
-+                .spread = placement.vanilla_spread,
++                .spread = placement.canopy != 0 ? 0.0f : placement.vanilla_spread,
 +                .shape = placement.vanilla_shape,
 +                .repicked = placement.repicked,
 +            });
@@ -3094,10 +2999,10 @@ index c7141fd..9460d7e 100644
      std::array<uint64_t, 8> args;
 diff --git a/src/core/hle/kernel/svc/svc_totk_spatial.cpp b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
 new file mode 100644
-index 0000000..66816ee
+index 0000000..22d7af3
 --- /dev/null
 +++ b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
-@@ -0,0 +1,1418 @@
+@@ -0,0 +1,1500 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -3291,43 +3196,111 @@ index 0000000..66816ee
 +    Clock::time_point last{};
 +} g_stats;
 +
++AudioCore::Spatial::Position DomeDir(f32 az_deg, f32 el_deg) {
++    constexpr f32 rad = 3.14159265f / 180.0f;
++    const f32 az = az_deg * rad;
++    const f32 el = el_deg * rad;
++    const f32 ce = std::cos(el);
++    constexpr f32 r = 5.0f;
++    return {r * ce * std::sin(az), r * std::sin(el), -r * ce * std::cos(az)};
++}
++
++struct DomeSpec {
++    u8 mode{0};   // 0 = none, 1 = clean zero-delay dynamic Atmos dome object(s)
++    u8 max_ch{2}; // 2 for mono/stereo weather, 4 for quad cavern/dungeon beds
++    std::array<AudioCore::Spatial::Position, 4> pos{};
++};
++
 +struct CachedAsset {
 +    std::string name;
-+    u8 canopy_with_3d{0};
-+    u8 canopy_no_3d{0};
++    bool ground_foliage{false}; // Env_GrassShake* / Env_BushShake: always keep steady in 5.1 bed
++    DomeSpec dome_with_3d{};
++    DomeSpec dome_no_3d{};
 +};
 +std::unordered_map<u64, CachedAsset> g_asset_cache;
 +std::unordered_map<std::string, u32> g_asset_diag;
 +Clock::time_point g_asset_diag_logged{};
 +
-+u8 ClassifyCanopy(std::string_view name, bool has_3d) {
++DomeSpec ClassifyDome(std::string_view name, bool has_3d) {
 +    if (name.empty()) {
-+        return 0;
++        return {};
 +    }
-+    // 1 = Overhead (70% top / 30% surround): sky rain, distant thunder, Ascend whoosh
-+    if (name.starts_with("Env_Rain_Near") || name.starts_with("Env_Rain_Far") ||
-+        name.starts_with("Env_FarawayThunder") || name.starts_with("Env_BrownNoise_Ascending")) {
-+        return 1;
++    const auto stereo_dome = [](f32 az_deg, f32 el_deg) {
++        return DomeSpec{1, 2, {DomeDir(-az_deg, el_deg), DomeDir(+az_deg, el_deg), {}, {}}};
++    };
++    const auto mono_dome = [](f32 az_deg, f32 el_deg) {
++        return DomeSpec{1, 2, {DomeDir(az_deg, el_deg), DomeDir(-az_deg, el_deg), {}, {}}};
++    };
++    // 1) Depths 4-channel underground cavern bed -> 4 independent dynamic overhead corner objects
++    if (name == "BaseNoise_UnderGrond_4ch") {
++        return DomeSpec{1,
++                        4,
++                        {DomeDir(-45.0f, 35.0f), DomeDir(+45.0f, 35.0f), DomeDir(-135.0f, 35.0f),
++                         DomeDir(+135.0f, 35.0f)}};
 +    }
-+    // Cave rain & Supercell: keep exact 3D direction if TotK gave them one, else overhead canopy.
-+    if (!has_3d && (name.starts_with("Env_Rain_") || name.starts_with("Supercell_"))) {
-+        return 1;
++    // Dungeon 4-corner base noise (separate mono streams per corner)
++    if (name == "Env_BaseNoise_Dungeon_Front_L") {
++        return mono_dome(-45.0f, 35.0f);
 +    }
-+    // 2 = SkyWind (55% top / 45% surround): blizzard, global/strong wind, skydiving glide wind
-+    if (name.starts_with("Env_SuperHeavySnow") || name.starts_with("Env_Wind_Global") ||
-+        name.starts_with("Env_FieldWind_Strong") || name.starts_with("Wind_Glide_") ||
++    if (name == "Env_BaseNoise_Dungeon_Front_R") {
++        return mono_dome(+45.0f, 35.0f);
++    }
++    if (name == "Env_BaseNoise_Dungeon_Rear_L") {
++        return mono_dome(-135.0f, 35.0f);
++    }
++    if (name == "Env_BaseNoise_Dungeon_Rear_R") {
++        return mono_dome(+135.0f, 35.0f);
++    }
++    // 2) Rain: TotK plays Near (2ch) + Far (2ch) simultaneously -> 4 independent dynamic overhead
++    //    objects forming a crisp, zero-delay 360-degree Atmos sky dome!
++    if (name.starts_with("Env_Rain_Near")) {
++        return stereo_dome(50.0f, 50.0f);
++    }
++    if (name.starts_with("Env_Rain_Far")) {
++        return stereo_dome(130.0f, 45.0f);
++    }
++    if (!has_3d && name.starts_with("Env_Rain_")) {
++        return stereo_dome(55.0f, 55.0f);
++    }
++    // 3) Distant thunder, Ascend whoosh, non-3D Supercell storm
++    if (name.starts_with("Env_FarawayThunder") || name.starts_with("Env_BrownNoise_Ascending") ||
++        (!has_3d && name.starts_with("Supercell_"))) {
++        return stereo_dome(55.0f, 60.0f);
++    }
++    // 4) Forest tree canopies: Far (2ch) wide overhead sides + Near (1ch) directly overhead
++    if (name.starts_with("Env_ForestShake_Far")) {
++        return stereo_dome(75.0f, 42.0f);
++    }
++    if (name.starts_with("Env_ForestShake_Near") || name.starts_with("Env_ForestShake")) {
++        return mono_dome(0.0f, 55.0f);
++    }
++    // 5) Skydiving, tower launch, blizzards & sky winds (clean dynamic overhead objects)
++    if (name == "Wind_Glide_Base_01") {
++        return mono_dome(-65.0f, 42.0f);
++    }
++    if (name == "Wind_Glide_Move_01") {
++        return mono_dome(+65.0f, 42.0f);
++    }
++    if (name.starts_with("Wind_Glide_")) {
++        return stereo_dome(50.0f, 55.0f);
++    }
++    if (name.starts_with("Env_SuperHeavySnow") || name.starts_with("Env_Wind_Global")) {
++        return stereo_dome(65.0f, 45.0f);
++    }
++    if (name.starts_with("Env_FieldWind_Strong") || name.starts_with("wind_high_") ||
++        name.starts_with("wind_low_") || name.starts_with("Pl_CannonJump_Wind") ||
 +        name == "SkyObj_AncientMemoryIsland_FallWind") {
-+        return 2;
++        return mono_dome(0.0f, 50.0f);
 +    }
-+    // 3 = TreeCanopy (65% top / 35% surround): rustling treetops overhead without swirling
-+    if (name.starts_with("Env_ForestShake")) {
-+        return 3;
-+    }
-+    // 4 = Enveloping (35% top / 65% surround): steady biome wind & Depths miasma wash
++    // 6) Steady biome winds & Depths miasma wash: wide open elevated sides
 +    if (name.starts_with("Env_FieldWind_") || name.starts_with("Env_Miasma_OpeningField")) {
-+        return 4;
++        return stereo_dome(90.0f, 25.0f);
 +    }
-+    return 0;
++    // 7) Non-3D ambient forest insects
++    if (!has_3d && name.starts_with("Env_ForestInsect")) {
++        return mono_dome(0.0f, 38.0f);
++    }
++    return {};
 +}
 +
 +/// Reads Nintendo's AMTA v5 asset name from holder+0x30 (verified 100% across TotK .bars).
@@ -3369,8 +3342,10 @@ index 0000000..66816ee
 +                    name.push_back(static_cast<char>(ch));
 +                }
 +                if (ok && name.size() >= 2) {
-+                    res.canopy_with_3d = ClassifyCanopy(name, true);
-+                    res.canopy_no_3d = ClassifyCanopy(name, false);
++                    res.ground_foliage =
++                        name.starts_with("Env_GrassShake") || name.starts_with("Env_BushShake");
++                    res.dome_with_3d = ClassifyDome(name, true);
++                    res.dome_no_3d = ClassifyDome(name, false);
 +                    res.name = std::move(name);
 +                }
 +            }
@@ -3945,9 +3920,8 @@ index 0000000..66816ee
 +            have = true;
 +        }
 +    }
-+    const u8 canopy_mode =
-+        canopy_on ? (have ? asset.canopy_with_3d : asset.canopy_no_3d) : u8{0};
-+    if (!have && canopy_mode == 0) {
++    const DomeSpec dome = canopy_on ? (have ? asset.dome_with_3d : asset.dome_no_3d) : DomeSpec{};
++    if (!have && dome.mode == 0) {
 +        record_asset_diag(s3d != 0 ? "miss-3d" : "2d");
 +        if (s3d != 0) {
 +            std::scoped_lock lk{g_points_mutex};
@@ -4202,20 +4176,22 @@ index 0000000..66816ee
 +        // Wide mono sounds also stay in the spatial pipeline (routed smoothly to the 7.1.4 bed in
 +        // hybrid mode via placement.wide + full-arc synthesis) so close-up sources like braziers
 +        // never pop out to vanilla 5.1 as you walk past them.
-+        if (channels > 2 || (channels == 2 && !stereo_on)) {
++        const bool is_dome = dome.mode != 0 && channels <= dome.max_ch;
++        if (!is_dome && (channels > 2 || (channels == 2 && !stereo_on))) {
 +            hand_back = true;
 +            ++g_stats.stereo_kept;
 +        }
-+        if (canopy_mode != 0 && !hand_back) {
-+            // Name-classified overhead Atmos canopy (rain, distant thunder, sky wind, tree canopy):
-+            // stays in the spatial pipeline with its dedicated 7.1.4 overhead canopy layout instead
-+            // of getting handed back to the ear-level 5.1 bed by b32-field.
-+            placement.canopy = canopy_mode;
-+            placement.wide = true;
-+            placement.position = {0.0f, 1.0f, -1.0f};
++        if (is_dome) {
++            // Name-classified overhead Atmos dome sound (rain, distant thunder, sky wind, tree
++            // canopy, 4ch Depths cavern): rendered as clean zero-delay dynamic Atmos objects
++            // (exact same crisp spherical HRTF as overhead world emitters, zero boxiness).
++            placement.canopy = 1;
++            placement.wide = false;
++            placement.position = dome.pos[0];
 +            placement.priority = 0.5f;
 +            ++g_stats.canopy;
-+        } else if ((field_ambience_on && j.field_ambience) || (handback_on && j.vanilla)) {
++        } else if ((field_ambience_on && (asset.ground_foliage || j.field_ambience)) ||
++                   (handback_on && j.vanilla)) {
 +            hand_back = true;
 +            ++j.handed_back;
 +        }
@@ -4248,17 +4224,18 @@ index 0000000..66816ee
 +    // one direction and drop the rest of the river stretching past you. TotK's entry+0x28 mask
 +    // and per-bin attenuation gains (+0x30) + distances (+0x34) hold EVERY occupied direction.
 +    // Partition the full occupied angular arc into up to 4 lobes so all modes hear the whole river.
-+    if (canopy_mode != 0 && !hand_back) {
-+        static constexpr std::array<const char*, 5> cnames{"none", "canopy-top", "canopy-wind",
-+                                                           "canopy-tree", "canopy-env"};
-+        record_asset_diag(cnames[std::min<u8>(canopy_mode, 4)]);
++    const bool is_dome_active = placement.canopy != 0 && !hand_back;
++    if (is_dome_active) {
++        record_asset_diag(channels == 4 ? "dome-4ch" : channels == 2 ? "dome-st" : "dome-1ch");
 +    } else if (hand_back) {
-+        record_asset_diag(channels > 2 ? "bed-mch" : "bed-b32");
++        record_asset_diag(asset.ground_foliage ? "bed-foliage"
++                          : channels > 2       ? "bed-mch"
++                                               : "bed-b32");
 +    } else {
 +        record_asset_diag(channels == 2 ? "3d-st" : "3d");
 +    }
 +    bool built_arc = false;
-+    if (!hand_back && canopy_mode == 0 && best_entry != 0 && best_bins == 64 && best_mask != 0) {
++    if (!hand_back && !is_dome_active && best_entry != 0 && best_bins == 64 && best_mask != 0) {
 +        const u32 occ = static_cast<u32>(std::popcount(best_mask));
 +        if (occ > best.n && occ >= 4) {
 +            struct BinInfo {
@@ -4385,7 +4362,7 @@ index 0000000..66816ee
 +            }
 +        }
 +    }
-+    if (canopy_mode == 0 && !built_arc && best.n > 1) {
++    if (!is_dome_active && !built_arc && best.n > 1) {
 +        f32 norm{0.0f};
 +        for (u32 k = 0; k < best.n; ++k) {
 +            const f32 w = 1.0f / std::max(best.pts_dist[k], 1.0f);
@@ -4418,7 +4395,7 @@ index 0000000..66816ee
 +        const f32 c = std::cos(rad), s = std::sin(rad);
 +        return AudioCore::Spatial::Position{p[0] * c - p[2] * s, p[1], p[0] * s + p[2] * c};
 +    };
-+    const bool stereo_pair = !hand_back && channels == 2 && ch_count == 2;
++    const bool stereo_pair = !hand_back && !is_dome_active && channels == 2 && ch_count == 2;
 +    AudioCore::Spatial::Position stereo_pos_l = best.local;
 +    AudioCore::Spatial::Position stereo_pos_r = best.local;
 +    if (stereo_pair) {
@@ -4470,6 +4447,16 @@ index 0000000..66816ee
 +        if (hand_back) {
 +            // Not placed at all: the voice plays exactly as in vanilla.
 +            bus.ClearPlacement(node_id);
++        } else if (is_dome_active) {
++            auto voice_placement = placement;
++            voice_placement.serial = serial;
++            voice_placement.count = 1;
++            voice_placement.position = dome.pos[c < 4 ? c : 0];
++            if (channels == 2 && ch_count == 2) {
++                voice_placement.stereo_role = c == 0 ? 1 : 2;
++                voice_placement.stereo_partner = ch_nodes[1 - c];
++            }
++            bus.SetPlacement(node_id, voice_placement);
 +        } else if (stereo_pair) {
 +            auto voice_placement = placement;
 +            voice_placement.serial = serial;

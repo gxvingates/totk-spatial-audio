@@ -16,19 +16,21 @@ TotK routes all four wet reverb/aux buses (`Mix 4–7`, driven by `GameReverbCon
 - **Ear-level 7.1 bed:** Preserves TotK's exact 5.1 reverb mapped constant-power across `FL/FR/FC/SL/SR/BL/BR`.
 - **Overhead 4-channel canopy (`TFL/TFR/TBL/TBR`):** Taps `Mix 8` directly through 4 mutually-prime pure delays (`17 / 23 / 29 / 37 ms`) and ceiling air-absorption filters (`180 Hz` HP / `5.5 kHz` LP), controlled by `EDEN_SPATIAL_REVERB_HEIGHT` (default `0.45`).
 
-## 3. Name-Aware Overhead Atmos Canopies (`EDEN_SPATIAL_CANOPY=1`)
-Non-positional weather, sky, and elevated canopy layers (which Switch's 5.1 engine can only mix to ear level) are classified by exact `AMTA` asset name and rendered across 7.1.4 with constant-power, flat prime-delay decorrelation (preserving stereo L/R separation with zero metallic resonance):
+## 3. Name-Aware Overhead Atmos Dome Objects (`EDEN_SPATIAL_CANOPY=1`)
+Non-positional weather, sky, cavern, and elevated canopy layers (which Switch's 5.1 engine can only mix to ear level) are classified by exact `AMTA` asset name and placed as **clean, zero-delay dynamic Atmos objects (`AudioObjectType_Dynamic`)** — using the exact same crisp spherical HRTF as overhead world emitters, with zero multi-tap delay boxiness:
 
-| Atmos Class | Overhead / Ear Split | TotK Asset Prefixes | Ch | Notes |
+| Atmos Dome Group | Dynamic Object Positions (`az`, `el`) | TotK Assets | Ch | Notes |
 |---|---|---|---|---|
-| **Overhead Canopy** (`1`) | 70% top / 30% ear | `Env_Rain_Near*`, `Env_Rain_Far*`, `Env_FarawayThunder*`, `Env_BrownNoise_Ascending*`, non-3D `Env_Rain_Cave*` / `Supercell_*` | 2 | Sky rain, distant thunder rolls, Ascend through ceiling; follows TotK's own roof/cave occlusion & LPF in real time |
-| **Sky & Storm Wind** (`2`) | 55% top / 45% ear | `Env_SuperHeavySnow*`, `Env_Wind_Global*`, `Env_FieldWind_Strong*`, `Wind_Glide_*`, `SkyObj_AncientMemoryIsland_FallWind` | 1–2 | Blizzards, strong gusts, skydiving glide & dive wind |
-| **Tree Canopy** (`3`) | 65% top / 35% ear | `Env_ForestShake*` (`Near_01`, `Far_01`) | 1–2 | Rustling tree leaves elevated overhead without swirling |
-| **Enveloping Biome** (`4`) | 35% top / 65% ear | `Env_FieldWind_Normal`, `Env_FieldWind_Cold`, `Env_FieldWind_Minus`, `Env_Miasma_OpeningField` | 2 | Steady biome wind & Depths gloom presence |
+| **Rain Sky Dome** | Near: `(-50°, +50°)`, `(+50°, +50°)`<br>Far: `(-130°, +45°)`, `(+130°, +45°)` | `Env_Rain_Near*`, `Env_Rain_Far*`, non-3D `Env_Rain_Cave*` | 2 + 2 | 4 independent studio rain channels forming a natural 360° overhead dome; follows TotK's real-time roof/cave occlusion & LPF |
+| **Depths & Dungeon Cavern Dome** | `(-45°, +35°)`, `(+45°, +35°)`, `(-135°, +35°)`, `(+135°, +35°)` | `BaseNoise_UnderGrond_4ch` (4ch), `Env_BaseNoise_Dungeon_Front/Rear_L/R` | 4 | Turns the Depths' 4-channel subterranean bed and dungeon ambience into a 4-corner elevated Atmos cavern dome |
+| **Distant Thunder, Supercell & Ascend** | `(-55°, +60°)`, `(+55°, +60°)` | `Env_FarawayThunder*`, `Env_BrownNoise_Ascending*`, non-3D `Supercell_*` | 2 | Overhead thunder rolls & Ascend stone whoosh |
+| **Tree Canopy** | Far: `(-75°, +42°)`, `(+75°, +42°)`<br>Near: `(0°, +55°)` | `Env_ForestShake_Far*`, `Env_ForestShake_Near*` | 2 + 1 | Rustling treetops overhead without swirling |
+| **Skydiving, Launch & Storm Wind** | Glide: `(-65°, +42°)` / `(+65°, +42°)`<br>Dive/Snow/Global: `±50–65°, +45–55°`<br>Strong/Tower: `(0°, +50°)` | `Wind_Glide_*`, `wind_high_*`, `wind_low_*`, `Pl_CannonJump_Wind*`, `Env_SuperHeavySnow*`, `Env_Wind_Global*`, `Env_FieldWind_Strong*` | 1–2 | Clean overhead rush while diving from Skyview Towers or flying through storms |
+| **Biome Wind & Non-3D Forest Insects** | Wind: `(-90°, +25°)`, `(+90°, +25°)`<br>Insects: `(0°, +38°)` | `Env_FieldWind_Normal/Cold/Minus`, `Env_Miasma_OpeningField`, non-3D `Env_ForestInsect*` | 1–2 | Wide open elevated ambience |
 
 ## 4. Kept Strictly on the Ear-Level Bed (Not Lifted Overhead)
 - **Music / BGM** (`Mix 1`, `BGM_*`)
 - **UI / Menus / Purah Pad** (`Sys_*`)
-- **Ground Foliage Underfoot:** `Env_GrassShake_*`, `Env_BushShake` (32-bin terrain probes kept grounded in the 5.1/7.1 bed so they never swirl)
+- **Ground Foliage Underfoot (By Exact Name):** `Env_GrassShake_*`, `Env_BushShake` — always kept grounded and steady in the 5.1/7.1 bed so shifting terrain probes never swirl in the overworld or Depths
 - **Player Gear Noise:** `EquipmentNoise_*`
-- **Pre-baked Multichannel Beds:** `BaseNoise_UnderGrond_4ch` (4ch), `Env_Subspace_00` (6ch)
+- **6-Channel Subspace Bed:** `Env_Subspace_00` (6ch)

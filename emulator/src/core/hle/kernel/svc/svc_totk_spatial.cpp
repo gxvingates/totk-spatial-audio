@@ -191,43 +191,111 @@ struct Stats {
     Clock::time_point last{};
 } g_stats;
 
+AudioCore::Spatial::Position DomeDir(f32 az_deg, f32 el_deg) {
+    constexpr f32 rad = 3.14159265f / 180.0f;
+    const f32 az = az_deg * rad;
+    const f32 el = el_deg * rad;
+    const f32 ce = std::cos(el);
+    constexpr f32 r = 5.0f;
+    return {r * ce * std::sin(az), r * std::sin(el), -r * ce * std::cos(az)};
+}
+
+struct DomeSpec {
+    u8 mode{0};   // 0 = none, 1 = clean zero-delay dynamic Atmos dome object(s)
+    u8 max_ch{2}; // 2 for mono/stereo weather, 4 for quad cavern/dungeon beds
+    std::array<AudioCore::Spatial::Position, 4> pos{};
+};
+
 struct CachedAsset {
     std::string name;
-    u8 canopy_with_3d{0};
-    u8 canopy_no_3d{0};
+    bool ground_foliage{false}; // Env_GrassShake* / Env_BushShake: always keep steady in 5.1 bed
+    DomeSpec dome_with_3d{};
+    DomeSpec dome_no_3d{};
 };
 std::unordered_map<u64, CachedAsset> g_asset_cache;
 std::unordered_map<std::string, u32> g_asset_diag;
 Clock::time_point g_asset_diag_logged{};
 
-u8 ClassifyCanopy(std::string_view name, bool has_3d) {
+DomeSpec ClassifyDome(std::string_view name, bool has_3d) {
     if (name.empty()) {
-        return 0;
+        return {};
     }
-    // 1 = Overhead (70% top / 30% surround): sky rain, distant thunder, Ascend whoosh
-    if (name.starts_with("Env_Rain_Near") || name.starts_with("Env_Rain_Far") ||
-        name.starts_with("Env_FarawayThunder") || name.starts_with("Env_BrownNoise_Ascending")) {
-        return 1;
+    const auto stereo_dome = [](f32 az_deg, f32 el_deg) {
+        return DomeSpec{1, 2, {DomeDir(-az_deg, el_deg), DomeDir(+az_deg, el_deg), {}, {}}};
+    };
+    const auto mono_dome = [](f32 az_deg, f32 el_deg) {
+        return DomeSpec{1, 2, {DomeDir(az_deg, el_deg), DomeDir(-az_deg, el_deg), {}, {}}};
+    };
+    // 1) Depths 4-channel underground cavern bed -> 4 independent dynamic overhead corner objects
+    if (name == "BaseNoise_UnderGrond_4ch") {
+        return DomeSpec{1,
+                        4,
+                        {DomeDir(-45.0f, 35.0f), DomeDir(+45.0f, 35.0f), DomeDir(-135.0f, 35.0f),
+                         DomeDir(+135.0f, 35.0f)}};
     }
-    // Cave rain & Supercell: keep exact 3D direction if TotK gave them one, else overhead canopy.
-    if (!has_3d && (name.starts_with("Env_Rain_") || name.starts_with("Supercell_"))) {
-        return 1;
+    // Dungeon 4-corner base noise (separate mono streams per corner)
+    if (name == "Env_BaseNoise_Dungeon_Front_L") {
+        return mono_dome(-45.0f, 35.0f);
     }
-    // 2 = SkyWind (55% top / 45% surround): blizzard, global/strong wind, skydiving glide wind
-    if (name.starts_with("Env_SuperHeavySnow") || name.starts_with("Env_Wind_Global") ||
-        name.starts_with("Env_FieldWind_Strong") || name.starts_with("Wind_Glide_") ||
+    if (name == "Env_BaseNoise_Dungeon_Front_R") {
+        return mono_dome(+45.0f, 35.0f);
+    }
+    if (name == "Env_BaseNoise_Dungeon_Rear_L") {
+        return mono_dome(-135.0f, 35.0f);
+    }
+    if (name == "Env_BaseNoise_Dungeon_Rear_R") {
+        return mono_dome(+135.0f, 35.0f);
+    }
+    // 2) Rain: TotK plays Near (2ch) + Far (2ch) simultaneously -> 4 independent dynamic overhead
+    //    objects forming a crisp, zero-delay 360-degree Atmos sky dome!
+    if (name.starts_with("Env_Rain_Near")) {
+        return stereo_dome(50.0f, 50.0f);
+    }
+    if (name.starts_with("Env_Rain_Far")) {
+        return stereo_dome(130.0f, 45.0f);
+    }
+    if (!has_3d && name.starts_with("Env_Rain_")) {
+        return stereo_dome(55.0f, 55.0f);
+    }
+    // 3) Distant thunder, Ascend whoosh, non-3D Supercell storm
+    if (name.starts_with("Env_FarawayThunder") || name.starts_with("Env_BrownNoise_Ascending") ||
+        (!has_3d && name.starts_with("Supercell_"))) {
+        return stereo_dome(55.0f, 60.0f);
+    }
+    // 4) Forest tree canopies: Far (2ch) wide overhead sides + Near (1ch) directly overhead
+    if (name.starts_with("Env_ForestShake_Far")) {
+        return stereo_dome(75.0f, 42.0f);
+    }
+    if (name.starts_with("Env_ForestShake_Near") || name.starts_with("Env_ForestShake")) {
+        return mono_dome(0.0f, 55.0f);
+    }
+    // 5) Skydiving, tower launch, blizzards & sky winds (clean dynamic overhead objects)
+    if (name == "Wind_Glide_Base_01") {
+        return mono_dome(-65.0f, 42.0f);
+    }
+    if (name == "Wind_Glide_Move_01") {
+        return mono_dome(+65.0f, 42.0f);
+    }
+    if (name.starts_with("Wind_Glide_")) {
+        return stereo_dome(50.0f, 55.0f);
+    }
+    if (name.starts_with("Env_SuperHeavySnow") || name.starts_with("Env_Wind_Global")) {
+        return stereo_dome(65.0f, 45.0f);
+    }
+    if (name.starts_with("Env_FieldWind_Strong") || name.starts_with("wind_high_") ||
+        name.starts_with("wind_low_") || name.starts_with("Pl_CannonJump_Wind") ||
         name == "SkyObj_AncientMemoryIsland_FallWind") {
-        return 2;
+        return mono_dome(0.0f, 50.0f);
     }
-    // 3 = TreeCanopy (65% top / 35% surround): rustling treetops overhead without swirling
-    if (name.starts_with("Env_ForestShake")) {
-        return 3;
-    }
-    // 4 = Enveloping (35% top / 65% surround): steady biome wind & Depths miasma wash
+    // 6) Steady biome winds & Depths miasma wash: wide open elevated sides
     if (name.starts_with("Env_FieldWind_") || name.starts_with("Env_Miasma_OpeningField")) {
-        return 4;
+        return stereo_dome(90.0f, 25.0f);
     }
-    return 0;
+    // 7) Non-3D ambient forest insects
+    if (!has_3d && name.starts_with("Env_ForestInsect")) {
+        return mono_dome(0.0f, 38.0f);
+    }
+    return {};
 }
 
 /// Reads Nintendo's AMTA v5 asset name from holder+0x30 (verified 100% across TotK .bars).
@@ -269,8 +337,10 @@ CachedAsset LookupAsset(Core::Memory::Memory& mem, u64 holder) {
                     name.push_back(static_cast<char>(ch));
                 }
                 if (ok && name.size() >= 2) {
-                    res.canopy_with_3d = ClassifyCanopy(name, true);
-                    res.canopy_no_3d = ClassifyCanopy(name, false);
+                    res.ground_foliage =
+                        name.starts_with("Env_GrassShake") || name.starts_with("Env_BushShake");
+                    res.dome_with_3d = ClassifyDome(name, true);
+                    res.dome_no_3d = ClassifyDome(name, false);
                     res.name = std::move(name);
                 }
             }
@@ -845,9 +915,8 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
             have = true;
         }
     }
-    const u8 canopy_mode =
-        canopy_on ? (have ? asset.canopy_with_3d : asset.canopy_no_3d) : u8{0};
-    if (!have && canopy_mode == 0) {
+    const DomeSpec dome = canopy_on ? (have ? asset.dome_with_3d : asset.dome_no_3d) : DomeSpec{};
+    if (!have && dome.mode == 0) {
         record_asset_diag(s3d != 0 ? "miss-3d" : "2d");
         if (s3d != 0) {
             std::scoped_lock lk{g_points_mutex};
@@ -1102,20 +1171,22 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
         // Wide mono sounds also stay in the spatial pipeline (routed smoothly to the 7.1.4 bed in
         // hybrid mode via placement.wide + full-arc synthesis) so close-up sources like braziers
         // never pop out to vanilla 5.1 as you walk past them.
-        if (channels > 2 || (channels == 2 && !stereo_on)) {
+        const bool is_dome = dome.mode != 0 && channels <= dome.max_ch;
+        if (!is_dome && (channels > 2 || (channels == 2 && !stereo_on))) {
             hand_back = true;
             ++g_stats.stereo_kept;
         }
-        if (canopy_mode != 0 && !hand_back) {
-            // Name-classified overhead Atmos canopy (rain, distant thunder, sky wind, tree canopy):
-            // stays in the spatial pipeline with its dedicated 7.1.4 overhead canopy layout instead
-            // of getting handed back to the ear-level 5.1 bed by b32-field.
-            placement.canopy = canopy_mode;
-            placement.wide = true;
-            placement.position = {0.0f, 1.0f, -1.0f};
+        if (is_dome) {
+            // Name-classified overhead Atmos dome sound (rain, distant thunder, sky wind, tree
+            // canopy, 4ch Depths cavern): rendered as clean zero-delay dynamic Atmos objects
+            // (exact same crisp spherical HRTF as overhead world emitters, zero boxiness).
+            placement.canopy = 1;
+            placement.wide = false;
+            placement.position = dome.pos[0];
             placement.priority = 0.5f;
             ++g_stats.canopy;
-        } else if ((field_ambience_on && j.field_ambience) || (handback_on && j.vanilla)) {
+        } else if ((field_ambience_on && (asset.ground_foliage || j.field_ambience)) ||
+                   (handback_on && j.vanilla)) {
             hand_back = true;
             ++j.handed_back;
         }
@@ -1148,17 +1219,18 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
     // one direction and drop the rest of the river stretching past you. TotK's entry+0x28 mask
     // and per-bin attenuation gains (+0x30) + distances (+0x34) hold EVERY occupied direction.
     // Partition the full occupied angular arc into up to 4 lobes so all modes hear the whole river.
-    if (canopy_mode != 0 && !hand_back) {
-        static constexpr std::array<const char*, 5> cnames{"none", "canopy-top", "canopy-wind",
-                                                           "canopy-tree", "canopy-env"};
-        record_asset_diag(cnames[std::min<u8>(canopy_mode, 4)]);
+    const bool is_dome_active = placement.canopy != 0 && !hand_back;
+    if (is_dome_active) {
+        record_asset_diag(channels == 4 ? "dome-4ch" : channels == 2 ? "dome-st" : "dome-1ch");
     } else if (hand_back) {
-        record_asset_diag(channels > 2 ? "bed-mch" : "bed-b32");
+        record_asset_diag(asset.ground_foliage ? "bed-foliage"
+                          : channels > 2       ? "bed-mch"
+                                               : "bed-b32");
     } else {
         record_asset_diag(channels == 2 ? "3d-st" : "3d");
     }
     bool built_arc = false;
-    if (!hand_back && canopy_mode == 0 && best_entry != 0 && best_bins == 64 && best_mask != 0) {
+    if (!hand_back && !is_dome_active && best_entry != 0 && best_bins == 64 && best_mask != 0) {
         const u32 occ = static_cast<u32>(std::popcount(best_mask));
         if (occ > best.n && occ >= 4) {
             struct BinInfo {
@@ -1285,7 +1357,7 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
             }
         }
     }
-    if (canopy_mode == 0 && !built_arc && best.n > 1) {
+    if (!is_dome_active && !built_arc && best.n > 1) {
         f32 norm{0.0f};
         for (u32 k = 0; k < best.n; ++k) {
             const f32 w = 1.0f / std::max(best.pts_dist[k], 1.0f);
@@ -1318,7 +1390,7 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
         const f32 c = std::cos(rad), s = std::sin(rad);
         return AudioCore::Spatial::Position{p[0] * c - p[2] * s, p[1], p[0] * s + p[2] * c};
     };
-    const bool stereo_pair = !hand_back && channels == 2 && ch_count == 2;
+    const bool stereo_pair = !hand_back && !is_dome_active && channels == 2 && ch_count == 2;
     AudioCore::Spatial::Position stereo_pos_l = best.local;
     AudioCore::Spatial::Position stereo_pos_r = best.local;
     if (stereo_pair) {
@@ -1370,6 +1442,16 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
         if (hand_back) {
             // Not placed at all: the voice plays exactly as in vanilla.
             bus.ClearPlacement(node_id);
+        } else if (is_dome_active) {
+            auto voice_placement = placement;
+            voice_placement.serial = serial;
+            voice_placement.count = 1;
+            voice_placement.position = dome.pos[c < 4 ? c : 0];
+            if (channels == 2 && ch_count == 2) {
+                voice_placement.stereo_role = c == 0 ? 1 : 2;
+                voice_placement.stereo_partner = ch_nodes[1 - c];
+            }
+            bus.SetPlacement(node_id, voice_placement);
         } else if (stereo_pair) {
             auto voice_placement = placement;
             voice_placement.serial = serial;

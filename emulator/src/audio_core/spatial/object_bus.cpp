@@ -511,11 +511,13 @@ void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
                 .volume = placement.volume,
                 .priority = placement.priority,
                 .samples = scratch[key],
-                .diffuse = placement.canopy != 0 || placement.wide || placement.object_share < 0.99f,
+                // Overhead dome objects (canopy != 0) stay crisp dynamic Atmos objects
+                // (never forced into the static bed).
+                .diffuse = placement.canopy == 0 && (placement.wide || placement.object_share < 0.99f),
                 .stereo = placement.stereo_role != 0,
                 .stereo_role = placement.stereo_role,
                 .canopy = placement.canopy,
-                .spread = placement.vanilla_spread,
+                .spread = placement.canopy != 0 ? 0.0f : placement.vanilla_spread,
                 .shape = placement.vanilla_shape,
                 .repicked = placement.repicked,
             });

@@ -864,9 +864,6 @@ private:
             std::erase_if(decorrelators, [&](const auto& kv) {
                 return !smoothed.contains(kv.first) && !objects.contains(kv.first);
             });
-            std::erase_if(canopy_states, [&](const auto& kv) {
-                return pass_counter - kv.second.pass > 100;
-            });
         }
         Spatial::ObjectSource* source = test_source ? test_source.get() : g_object_source.load();
         if (!source) {
@@ -889,19 +886,27 @@ private:
                 (void)unstable; // spreading unstable sounds evenly sounded boxed in; see the hook
                 // Wide decoded stereo sounds (rivers, large waterfalls) keep their decoded L/R
                 // spread in the 7.1.4 bed (with zero all-pass phasing and full overhead lift).
-                // Discrete single/localized stereo sources stay razor-sharp dynamic objects.
-                const bool wide_stereo = b.stereo && (b.diffuse || b.spread > 0.2f);
+                // Discrete single/localized stereo sources and overhead Atmos dome sounds
+                // (canopy != 0: rain, thunder, sky wind, trees, 4ch Depths cavern) stay crisp,
+                // zero-delay dynamic Atmos objects for clean spherical HRTF (zero boxiness).
+                const bool wide_stereo =
+                    b.canopy == 0 && b.stereo && (b.diffuse || b.spread > 0.2f);
                 const f32 game_spread =
-                    wide_stereo
-                        ? b.spread
-                        : b.multipoint
-                              ? b.spread * std::clamp((b.repicked - 0.2f) / 0.4f, 0.0f, 1.0f)
-                              : 0.0f;
-                const f32 spread = std::max(std::clamp((game_spread - 0.1f) / 0.6f, 0.0f, 1.0f) *
-                                                vanilla_spread,
-                                            (near_radius > 0.0f && len < near_radius)
-                                                ? 1.0f - len / near_radius
-                                                : 0.0f);
+                    b.canopy != 0
+                        ? 0.0f
+                        : wide_stereo
+                              ? b.spread
+                              : b.multipoint
+                                    ? b.spread * std::clamp((b.repicked - 0.2f) / 0.4f, 0.0f, 1.0f)
+                                    : 0.0f;
+                const f32 spread =
+                    b.canopy != 0
+                        ? 0.0f
+                        : std::max(std::clamp((game_spread - 0.1f) / 0.6f, 0.0f, 1.0f) *
+                                       vanilla_spread,
+                                   (near_radius > 0.0f && len < near_radius)
+                                       ? 1.0f - len / near_radius
+                                       : 0.0f);
                 if (rear_width > 0.0f && len > 1e-3f && pos[2] > 0.0f) {
                     // Rear hemisphere: d = degrees off dead-behind, warped d' = 90 (d/90)^k.
                     const f32 hz = std::sqrt(pos[0] * pos[0] + pos[2] * pos[2]);
@@ -922,22 +927,11 @@ private:
                 }
                 pending.push_back(Pending{b.key, pos, b.volume, b.priority,
                                           {b.samples.begin(), b.samples.begin() + frames},
-                                          spread, b.diffuse || wide_stereo || spread > 0.3f,
+                                          spread,
+                                          b.canopy == 0 && (b.diffuse || wide_stereo || spread > 0.3f),
                                           b.multipoint, b.shape, b.canopy, b.stereo_role});
             });
         }
-
-        // Overhead Atmos canopy sounds (rain, distant thunder, sky wind, tree canopy):
-        // always routed through the 7.1.4 ceiling + surround canopy renderer with constant-power
-        // prime pure-delay decorrelation (zero metallic resonance, zero L/R cross-bleed).
-        last_bed_sounds = 0;
-        for (const auto& p : pending) {
-            if (p.canopy != 0) {
-                ++last_bed_sounds;
-                RenderCanopy(p, frames);
-            }
-        }
-        std::erase_if(pending, [](const Pending& p) { return p.canopy != 0; });
 
         // Keep already-placed objects stable: they win ties against newcomers.
         std::stable_sort(pending.begin(), pending.end(), [&](const Pending& a, const Pending& b) {
@@ -953,6 +947,7 @@ private:
         // Bed mode: every positioned sound is panned by its true direction (elevation included)
         // across the 7.1.4 static channels instead of becoming a dynamic object. The endpoint
         // renders those channels like any speaker bed (smooth headphone virtualisation).
+        last_bed_sounds = 0;
         if (bed_mode || hybrid_mode) {
             for (auto& p : pending) {
                 if (hybrid_mode && !p.diffuse) {
@@ -1064,84 +1059,6 @@ private:
     void PanToStatics(const Pending& p, u32 frames) {
         const auto gains = ComputeGains(p.position, p.spread, p.shape);
         MixGains(p, gains, frames);
-    }
-
-    /// Constant-power 7.1.4 overhead canopy renderer for rain, distant thunder, sky wind,
-    /// and tree canopies. Stereo pairs keep L on left speakers and R on right speakers; front/back
-    /// and height/ear taps use flat mutually-prime pure delays so the canopy sounds wide, natural,
-    /// and completely free of comb-filtering or metallic all-pass coloration.
-    void RenderCanopy(const Pending& p, u32 frames) {
-        auto [it, fresh] = canopy_states.try_emplace(p.key);
-        auto& st = it->second;
-        if (fresh || st.canopy != p.canopy || st.stereo_role != p.stereo_role) {
-            st.taps.clear();
-            st.canopy = p.canopy;
-            st.stereo_role = p.stereo_role;
-            st.last_vol = 0.0f;
-            // Overhead power fraction per canopy class (1=Overhead, 2=SkyWind, 3=TreeCanopy, 4=Enveloping)
-            static constexpr std::array<f32, 5> top_frac{0.0f, 0.70f, 0.55f, 0.65f, 0.35f};
-            const f32 top_p = top_frac[std::min<u8>(p.canopy, 4)];
-            const f32 ear_p = 1.0f - top_p;
-            const auto add_tap = [&](u32 spk, f32 power, std::size_t delay_samples) {
-                if (power <= 1e-6f) {
-                    return;
-                }
-                CanopyState::Tap tap;
-                tap.spk = spk;
-                tap.gain = std::sqrt(power);
-                if (delay_samples > 0) {
-                    tap.buf.assign(delay_samples, 0.0f);
-                }
-                st.taps.push_back(std::move(tap));
-            };
-            // OverflowSpeakers: 0=FL 1=FR 2=FC 3=SL 4=SR 5=BL 6=BR 7=TFL 8=TFR 9=TBL 10=TBR
-            if (p.stereo_role == 1) {
-                add_tap(7, 0.50f * top_p, 0);    // TFL (0 ms)
-                add_tap(9, 0.50f * top_p, 912);  // TBL (19 ms)
-                add_tap(0, 0.40f * ear_p, 336);  // FL (7 ms)
-                add_tap(3, 0.35f * ear_p, 624);  // SL (13 ms)
-                add_tap(5, 0.25f * ear_p, 1392); // BL (29 ms)
-            } else if (p.stereo_role == 2) {
-                add_tap(8, 0.50f * top_p, 0);    // TFR (0 ms)
-                add_tap(10, 0.50f * top_p, 1104);// TBR (23 ms)
-                add_tap(1, 0.40f * ear_p, 432);  // FR (9 ms)
-                add_tap(4, 0.35f * ear_p, 816);  // SR (17 ms)
-                add_tap(6, 0.25f * ear_p, 1488); // BR (31 ms)
-            } else {
-                add_tap(7, 0.25f * top_p, 0);    // TFL (0 ms)
-                add_tap(8, 0.25f * top_p, 528);  // TFR (11 ms)
-                add_tap(9, 0.25f * top_p, 912);  // TBL (19 ms)
-                add_tap(10, 0.25f * top_p, 1392);// TBR (29 ms)
-                add_tap(0, 0.25f * ear_p, 336);  // FL (7 ms)
-                add_tap(1, 0.25f * ear_p, 816);  // FR (17 ms)
-                add_tap(3, 0.25f * ear_p, 1104); // SL (23 ms)
-                add_tap(4, 0.25f * ear_p, 1776); // SR (37 ms)
-            }
-        }
-        const bool resume = !fresh && st.pass + 1 != pass_counter;
-        st.pass = pass_counter;
-        const f32 v1 = std::max(p.volume * object_gain, 0.0f);
-        const f32 v0 = (fresh || resume) ? 0.0f : st.last_vol;
-        st.last_vol = v1;
-        const f32 step = (v1 - v0) / static_cast<f32>(std::max<u32>(frames, 1));
-        for (auto& tap : st.taps) {
-            f32* mix = &overflow_mix[tap.spk * frames];
-            if (tap.buf.empty()) {
-                for (u32 n = 0; n < frames; ++n) {
-                    const f32 v = (v0 + step * static_cast<f32>(n + 1)) * tap.gain;
-                    mix[n] += p.samples[n] * v;
-                }
-            } else {
-                const std::size_t d = tap.buf.size();
-                for (u32 n = 0; n < frames; ++n) {
-                    const f32 v = (v0 + step * static_cast<f32>(n + 1)) * tap.gain;
-                    const f32 out = tap.buf[tap.pos];
-                    tap.buf[tap.pos] = p.samples[n];
-                    tap.pos = tap.pos + 1 == d ? 0 : tap.pos + 1;
-                    mix[n] += out * v;
-                }
-            }
-        }
     }
 
     /// Smoothed directional distribution of a multi-emitter sound. The emitter points of
@@ -1389,20 +1306,6 @@ private:
     std::unordered_map<u64, SmoothState> smoothed;
     u64 pass_counter{};
     std::unordered_map<u64, RearCompensation> rear_eq;
-    struct CanopyState {
-        struct Tap {
-            u32 spk{};
-            f32 gain{};
-            std::vector<f32> buf;
-            std::size_t pos{};
-        };
-        std::vector<Tap> taps;
-        u8 canopy{0};
-        u8 stereo_role{0};
-        f32 last_vol{0.0f};
-        u64 pass{0};
-    };
-    std::unordered_map<u64, CanopyState> canopy_states;
     CeilingReverb ceiling_reverb;
     std::vector<Pending> pending;
     std::vector<s16> bed;
