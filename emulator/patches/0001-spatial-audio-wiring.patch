@@ -52,7 +52,7 @@ index 9627bf2..67747bf 100644
          LOG_WARNING(Service_Audio, "{}", dump);
          last_dump = dump;
 diff --git a/src/audio_core/renderer/command/command_buffer.cpp b/src/audio_core/renderer/command/command_buffer.cpp
-index ca6a236..e0bede9 100644
+index ca6a236..77e010e 100644
 --- a/src/audio_core/renderer/command/command_buffer.cpp
 +++ b/src/audio_core/renderer/command/command_buffer.cpp
 @@ -18,6 +18,7 @@
@@ -77,8 +77,41 @@ index ca6a236..e0bede9 100644
  
      GenerateEnd<VolumeRampCommand>(cmd);
  }
+@@ -309,13 +317,17 @@ void CommandBuffer::GenerateBiquadFilterCommand(const s32 node_id, EffectInfoBas
+ 
+ void CommandBuffer::GenerateMixCommand(const s32 node_id, const s16 input_index,
+                                        const s16 output_index, const s16 buffer_offset,
+-                                       const f32 volume, const u8 precision) {
++                                       const f32 volume, const u8 precision,
++                                       const s8 spatial_reverb_channel,
++                                       const f32 spatial_reverb_gain) {
+     auto& cmd{GenerateStart<MixCommand, CommandId::Mix>(node_id)};
+ 
+     cmd.input_index = input_index;
+     cmd.output_index = output_index;
+     cmd.volume = volume;
+     cmd.precision = precision;
++    cmd.spatial_reverb_channel = spatial_reverb_channel;
++    cmd.spatial_reverb_gain = spatial_reverb_gain;
+ 
+     GenerateEnd<MixCommand>(cmd);
+ }
+diff --git a/src/audio_core/renderer/command/command_buffer.h b/src/audio_core/renderer/command/command_buffer.h
+index 12e8c2c..567c3b3 100644
+--- a/src/audio_core/renderer/command/command_buffer.h
++++ b/src/audio_core/renderer/command/command_buffer.h
+@@ -177,7 +177,8 @@ public:
+      * @param precision     - Number of decimal bits for fixed point operations.
+      */
+     void GenerateMixCommand(s32 node_id, s16 input_index, s16 output_index, s16 buffer_offset,
+-                            f32 volume, u8 precision);
++                            f32 volume, u8 precision, s8 spatial_reverb_channel = -1,
++                            f32 spatial_reverb_gain = 0.0f);
+ 
+     /**
+      * Generate a mix ramp command, adding it to the command list.
 diff --git a/src/audio_core/renderer/command/command_generator.cpp b/src/audio_core/renderer/command/command_generator.cpp
-index 44f2665..8c5e2dc 100644
+index 44f2665..58571c7 100644
 --- a/src/audio_core/renderer/command/command_generator.cpp
 +++ b/src/audio_core/renderer/command/command_generator.cpp
 @@ -4,6 +4,12 @@
@@ -213,7 +246,7 @@ index 44f2665..8c5e2dc 100644
              if (voice_info.splitter_id != UnusedSplitterId) {
                  auto i{channel};
                  auto destination{splitter_context.GetDestinationData(voice_info.splitter_id, i)};
-@@ -275,7 +381,81 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
+@@ -275,7 +381,102 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
      }
  }
  
@@ -237,6 +270,25 @@ index 44f2665..8c5e2dc 100644
 +        }
 +    }
 +    return false;
++}
++
++bool CommandGenerator::IsWetReturnBus(MixInfo& mix_info) {
++    if (mix_info.mix_id == FinalMixId || mix_info.dst_mix_id != FinalMixId ||
++        mix_info.buffer_count < 4 || IsEffectBus(mix_info)) {
++        return false;
++    }
++    bool has_wet_source = false;
++    for (s32 m = 0; m < static_cast<s32>(mix_context.GetCount()); ++m) {
++        auto* src = mix_context.GetInfo(m);
++        if (src == nullptr || !src->in_use || src->dst_mix_id != mix_info.mix_id) {
++            continue;
++        }
++        if (!IsEffectBus(*src)) {
++            return false;
++        }
++        has_wet_source = true;
++    }
++    return has_wet_source;
 +}
 +
 +f32 CommandGenerator::DryChainGain(MixInfo* mix) {
@@ -286,7 +338,9 @@ index 44f2665..8c5e2dc 100644
 +                 "Spatial mix graph: mix {} buffers={} dst={} volume={:.3f} chain-gain={:.3f} "
 +                 "effects=[{}] -> {}",
 +                 mix->mix_id, mix->buffer_count, mix->dst_mix_id, mix->volume, DryChainGain(mix), fx,
-+                 IsEffectBus(*mix) ? "WET (kept for objects)" : "dry (replaced by object)");
++                 IsEffectBus(*mix)       ? "WET (kept for objects)"
++                 : IsWetReturnBus(*mix)  ? "WET-RETURN (overhead Atmos reverb)"
++                                         : "dry (replaced by object)");
 +    }
 +}
 +
@@ -295,17 +349,39 @@ index 44f2665..8c5e2dc 100644
      const auto voice_count{voice_context.GetCount()};
  
      for (u32 i = 0; i < voice_count; i++) {
+@@ -631,13 +832,18 @@ void CommandGenerator::GenerateMixCommands(MixInfo& mix_info) {
+         }
+     } else {
+         auto dest_mix_info{mix_context.GetInfo(mix_info.dst_mix_id)};
++        const bool tap_reverb =
++            IsWetReturnBus(mix_info) && Spatial::ObjectBus::Get().IsEnabled();
+         for (s16 i = 0; i < mix_info.buffer_count; i++) {
+             for (s16 j = 0; j < dest_mix_info->buffer_count; j++) {
+                 auto volume{mix_info.volume * mix_info.mix_volumes[i][j]};
+                 if (volume != 0.0f) {
++                    const s8 rev_ch = (tap_reverb && j >= 0 && j < 6) ? static_cast<s8>(j) : s8{-1};
++                    const f32 rev_gain = rev_ch >= 0 ? volume * dest_mix_info->volume : 0.0f;
+                     command_buffer.GenerateMixCommand(mix_info.node_id, mix_info.buffer_offset + i,
+                                                       dest_mix_info->buffer_offset + j,
+-                                                      mix_info.buffer_offset, volume, precision);
++                                                      mix_info.buffer_offset, volume, precision,
++                                                      rev_ch, rev_gain);
+                 }
+             }
+         }
 diff --git a/src/audio_core/renderer/command/command_generator.h b/src/audio_core/renderer/command/command_generator.h
-index b74ad52..c9793ad 100644
+index b74ad52..d39d74a 100644
 --- a/src/audio_core/renderer/command/command_generator.h
 +++ b/src/audio_core/renderer/command/command_generator.h
-@@ -340,6 +340,13 @@ private:
+@@ -340,6 +340,15 @@ private:
      MixContext& mix_context;
      /// Used for generating effects
      EffectContext& effect_context;
 +
 +    /// Spatial audio: does this mix carry a send effect (reverb, delay, aux DSP)?
 +    bool IsEffectBus(MixInfo& mix_info);
++    /// Spatial audio: is this a wet-only return bus fed exclusively by effect buses (e.g. Mix 8)?
++    bool IsWetReturnBus(MixInfo& mix_info);
 +    /// Spatial audio: gain the dry bus chain applies after the voice (bus volumes and transfers).
 +    f32 DryChainGain(MixInfo* mix);
 +    /// Spatial audio: log TotK's mix graph and how each bus is treated for objects.
@@ -313,6 +389,46 @@ index b74ad52..c9793ad 100644
      /// Used for generating sinks
      SinkContext& sink_context;
      /// Used for generating submixes
+diff --git a/src/audio_core/renderer/command/mix/mix.cpp b/src/audio_core/renderer/command/mix/mix.cpp
+index 581f48b..85e007e 100644
+--- a/src/audio_core/renderer/command/mix/mix.cpp
++++ b/src/audio_core/renderer/command/mix/mix.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "audio_core/adsp/apps/audio_renderer/command_list_processor.h"
+ #include "audio_core/renderer/command/mix/mix.h"
++#include "audio_core/spatial/object_bus.h"
+ #include "common/fixed_point.h"
+ 
+ namespace AudioCore::Renderer {
+@@ -51,6 +52,11 @@ void MixCommand::Process(const AudioRenderer::CommandListProcessor& processor) {
+         return;
+     }
+ 
++    if (spatial_reverb_channel >= 0 && spatial_reverb_gain != 0.0f) {
++        Spatial::ObjectBus::Get().AccumulateReverb(static_cast<u32>(spatial_reverb_channel), input,
++                                                   spatial_reverb_gain);
++    }
++
+     switch (precision) {
+     case 15:
+         ApplyMix<15>(output, input, volume, processor.sample_count);
+diff --git a/src/audio_core/renderer/command/mix/mix.h b/src/audio_core/renderer/command/mix/mix.h
+index 64c8123..9f717a1 100644
+--- a/src/audio_core/renderer/command/mix/mix.h
++++ b/src/audio_core/renderer/command/mix/mix.h
+@@ -50,6 +50,11 @@ struct MixCommand : ICommand {
+     s16 output_index;
+     /// Mix volume applied to the input
+     f32 volume;
++    /// Spatial audio: non-negative (0..5 = FL FR FC LFE SL SR) when tapping a wet-only reverb
++    /// return bus into the final mix for 3D overhead Atmos reverb; -1 otherwise.
++    s8 spatial_reverb_channel;
++    /// Spatial audio: combined wet return gain (including final mix volume) when tapping reverb.
++    f32 spatial_reverb_gain;
+ };
+ 
+ } // namespace AudioCore::Renderer
 diff --git a/src/audio_core/renderer/command/mix/volume_ramp.cpp b/src/audio_core/renderer/command/mix/volume_ramp.cpp
 index 6a585cc..6527682 100644
 --- a/src/audio_core/renderer/command/mix/volume_ramp.cpp
@@ -394,10 +510,10 @@ index 184d4e5..0c29131 100644
          Settings::AudioEngine::Null,
 diff --git a/src/audio_core/sink/spatial_sink.cpp b/src/audio_core/sink/spatial_sink.cpp
 new file mode 100644
-index 0000000..6002901
+index 0000000..1d40d2a
 --- /dev/null
 +++ b/src/audio_core/sink/spatial_sink.cpp
-@@ -0,0 +1,1339 @@
+@@ -0,0 +1,1444 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -646,6 +762,86 @@ index 0000000..6002901
 +    f32 last_db{-100.0f};
 +};
 +
++/// 3D overhead Atmos reverb renderer for TotK's dedicated wet reverb return bus (Mix 8).
++/// Feeds the four Atmos ceiling channels (TFL/TFR/TBL/TBR) with mutually-prime pure delays
++/// (17 / 23 / 29 / 37 ms at 48 kHz) so ceiling reflections stay completely uncorrelated from
++/// the ear-level reverb bed and from each other, plus gentle air-absorption filtering
++/// (180 Hz HP / 5.5 kHz LP) for a clean, cavernous overhead canopy with zero metallic ringing.
++class CeilingReverb {
++public:
++    CeilingReverb() {
++        static constexpr std::array<std::size_t, 4> delays{816, 1104, 1392, 1776};
++        for (std::size_t c = 0; c < 4; ++c) {
++            ch[c].buf.assign(delays[c], 0.0f);
++        }
++    }
++
++    void Reset() {
++        if (!dirty) {
++            return;
++        }
++        for (auto& c : ch) {
++            std::fill(c.buf.begin(), c.buf.end(), 0.0f);
++            c.pos = 0;
++            c.hp_x = 0.0f;
++            c.hp_y = 0.0f;
++            c.lp_y = 0.0f;
++        }
++        dirty = false;
++    }
++
++    void Mix(std::span<const f32> fl, std::span<const f32> fr, std::span<const f32> fc,
++             std::span<const f32> sl, std::span<const f32> sr, f32 gain, f32* tfl_out, f32* tfr_out,
++             f32* tbl_out, f32* tbr_out, u32 frames) {
++        const bool has_in = !fl.empty() || !fr.empty() || !fc.empty() || !sl.empty() || !sr.empty();
++        if (!has_in && !dirty) {
++            return;
++        }
++        if (has_in) {
++            dirty = true;
++        }
++        constexpr f32 hp_a = 0.9767f; // ~180 Hz 1-pole high-pass @ 48 kHz
++        constexpr f32 lp_a = 0.5130f; // ~5.5 kHz 1-pole low-pass @ 48 kHz
++        std::array<f32*, 4> outs{tfl_out, tfr_out, tbl_out, tbr_out};
++        for (u32 n = 0; n < frames; ++n) {
++            const f32 s_fl = n < fl.size() ? fl[n] : 0.0f;
++            const f32 s_fr = n < fr.size() ? fr[n] : 0.0f;
++            const f32 s_fc = n < fc.size() ? fc[n] : 0.0f;
++            const f32 s_sl = n < sl.size() ? sl[n] : 0.0f;
++            const f32 s_sr = n < sr.size() ? sr[n] : 0.0f;
++            const std::array<f32, 4> in{
++                (s_fl + 0.35f * s_fc + 0.25f * s_sl) * 0.9186f, // TFL
++                (s_fr + 0.35f * s_fc + 0.25f * s_sr) * 0.9186f, // TFR
++                (s_sl + 0.25f * s_fl) * 0.9701f,                // TBL
++                (s_sr + 0.25f * s_fr) * 0.9701f,                // TBR
++            };
++            for (std::size_t c = 0; c < 4; ++c) {
++                auto& st = ch[c];
++                const f32 x = in[c];
++                const f32 hp = hp_a * (st.hp_y + x - st.hp_x);
++                st.hp_x = x;
++                st.hp_y = hp;
++                st.lp_y += lp_a * (hp - st.lp_y);
++                const f32 delayed = st.buf[st.pos];
++                st.buf[st.pos] = st.lp_y;
++                st.pos = st.pos + 1 == st.buf.size() ? 0 : st.pos + 1;
++                outs[c][n] += delayed * gain;
++            }
++        }
++    }
++
++private:
++    struct Channel {
++        std::vector<f32> buf;
++        std::size_t pos{};
++        f32 hp_x{0.0f};
++        f32 hp_y{0.0f};
++        f32 lp_y{0.0f};
++    };
++    std::array<Channel, 4> ch;
++    bool dirty{false};
++};
++
 +class SpatialSinkStream final : public SinkStream {
 +public:
 +    SpatialSinkStream(Host& host, StreamType type_, u32 system_channels_, ComPtr<IMMDevice> device_,
@@ -742,11 +938,18 @@ index 0000000..6002901
 +        if (const char* sb = std::getenv("EDEN_SPATIAL_SURROUND_BACK")) {
 +            surround_back = std::clamp(static_cast<f32>(std::atof(sb)), 0.0f, 0.5f);
 +        }
++        //   EDEN_SPATIAL_REVERB_HEIGHT=g  0..1.5, wet gain of TotK's dedicated reverb bus (Mix 8)
++        //                                 fed into the 4 overhead Atmos channels (TFL/TFR/TBL/TBR)
++        //                                 with prime pure-delay decorrelation (0 disables).
++        if (const char* rh = std::getenv("EDEN_SPATIAL_REVERB_HEIGHT")) {
++            reverb_height = std::clamp(static_cast<f32>(std::atof(rh)), 0.0f, 1.5f);
++        }
 +        if (owns_objects) {
 +            LOG_INFO(Audio_Sink,
 +                     "Spatial: height crossover {:.0f} deg, decorrelation {:.2f}, rear width "
-+                     "{:.2f}, near radius {:.2f} m, surround back {:.2f}",
-+                     height_crossover, decorrelation, rear_width, near_radius, surround_back);
++                     "{:.2f}, near radius {:.2f} m, surround back {:.2f}, reverb height {:.2f}",
++                     height_crossover, decorrelation, rear_width, near_radius, surround_back,
++                     reverb_height);
 +        }
 +        if (owns_objects && (solo_objects || height_scale != 1.0f)) {
 +            LOG_INFO(Audio_Sink, "Spatial: demo mode, solo objects={} height x{}", solo_objects,
@@ -1332,6 +1535,22 @@ index 0000000..6002901
 +            }
 +        }
 +
++        // 3D overhead Atmos reverb from TotK's dedicated wet reverb return bus (Mix 8).
++        // Feeds TFL/TFR/TBL/TBR (overflow_mix indices 7..10) with prime pure delays and air
++        // absorption. Stays audible in F7 (Spatial only) so overhead reverb can be heard solo;
++        // resets cleanly when F3 switches to Vanilla.
++        if (owns_objects && !paused && mode != Mode::Vanilla && reverb_height > 0.0f &&
++            source == &Spatial::ObjectBus::Get()) {
++            auto& bus = Spatial::ObjectBus::Get();
++            ceiling_reverb.Mix(bus.LastReverbChannel(0), bus.LastReverbChannel(1),
++                               bus.LastReverbChannel(2), bus.LastReverbChannel(4),
++                               bus.LastReverbChannel(5), reverb_height, &overflow_mix[7 * frames],
++                               &overflow_mix[8 * frames], &overflow_mix[9 * frames],
++                               &overflow_mix[10 * frames], frames);
++        } else {
++            ceiling_reverb.Reset();
++        }
++
 +        FlushOverflow(frames);
 +    }
 +
@@ -1592,6 +1811,7 @@ index 0000000..6002901
 +    std::unordered_map<u64, SmoothState> smoothed;
 +    u64 pass_counter{};
 +    std::unordered_map<u64, RearCompensation> rear_eq;
++    CeilingReverb ceiling_reverb;
 +    std::vector<Pending> pending;
 +    std::vector<s16> bed;
 +    std::vector<f32> overflow_mix;
@@ -1626,6 +1846,7 @@ index 0000000..6002901
 +    f32 near_radius{0.75f};
 +    f32 vanilla_spread{1.0f};
 +    f32 surround_back{0.30f};
++    f32 reverb_height{0.45f};
 +    u64 passes{};
 +    u32 heartbeat{};
 +    u32 last_bed_sounds{};
@@ -1799,10 +2020,10 @@ index 0000000..c9725b5
 +} // namespace AudioCore::Sink
 diff --git a/src/audio_core/spatial/object_bus.cpp b/src/audio_core/spatial/object_bus.cpp
 new file mode 100644
-index 0000000..0ed1229
+index 0000000..1339995
 --- /dev/null
 +++ b/src/audio_core/spatial/object_bus.cpp
-@@ -0,0 +1,510 @@
+@@ -0,0 +1,557 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -2085,6 +2306,22 @@ index 0000000..0ed1229
 +    building.entries.push_back(std::move(entry));
 +}
 +
++void ObjectBus::AccumulateReverb(u32 channel, std::span<const s32> mix_samples, f32 gain) {
++    if (channel >= 6 || gain == 0.0f || mix_samples.empty() ||
++        !enabled.load(std::memory_order_relaxed)) {
++        return;
++    }
++    auto& dst = building.reverb[channel];
++    if (dst.size() < mix_samples.size()) {
++        dst.resize(mix_samples.size(), 0.0f);
++    }
++    const f32 scale = gain * (1.0f / 32768.0f);
++    for (std::size_t i = 0; i < mix_samples.size(); ++i) {
++        dst[i] += static_cast<f32>(mix_samples[i]) * scale;
++    }
++    building.has_reverb = true;
++}
++
 +void ObjectBus::EndFrame(u32 session_id, u32 sample_count) {
 +    // Only the first renderer session feeds the sink's object stream.
 +    if (session_id != 0) {
@@ -2093,6 +2330,9 @@ index 0000000..0ed1229
 +    }
 +    // Frames with no tagged voices still advance the timeline.
 +    building.frames = sample_count;
++    if (building.has_reverb) {
++        ++reverb_frames;
++    }
 +    // Mid/Side stereo decoding for paired 2-channel 3D sounds:
 +    // TotK encodes stereo 3D sounds as Mid (ch0: +L/+R) and Side (ch1: +L/-R) with negative mix
 +    // volumes on ch1. Decode back to exact studio L = 0.5*(M+S) and R = 0.5*(M-S) with exact
@@ -2134,9 +2374,8 @@ index 0000000..0ed1229
 +            const bool is_ms = (vp0 != vanilla_pans.end() && vp0->second.mid_side) ||
 +                               (vp1 != vanilla_pans.end() && vp1->second.mid_side);
 +            if (!e1 || e0.samples.size() != e1->samples.size()) {
-+                if (is_ms) {
-+                    e0.placement.volume = 0.0f;
-+                }
++                // Keep the primary Mid (0.5*(L+R)) channel audible as mono instead of muting it
++                // if its Side partner drops out for a single 5 ms frame.
 +                continue;
 +            }
 +            ++stereo_pairs;
@@ -2181,11 +2420,14 @@ index 0000000..0ed1229
 +        last_diag = now;
 +        LOG_INFO(Audio_Sink,
 +                 "Spatial bus 5s: placed voice-commands mono={} multichannel={}; object sends: "
-+                 "dry replaced={} effect kept={}; stereo pairs={} (mid-side={}); queue max-depth={} dropped={}",
++                 "dry replaced={} effect kept={}; stereo pairs={} (mid-side={}); reverb-frames={}; "
++                 "queue max-depth={} dropped={}",
 +                 placed_mono.exchange(0), placed_multi.exchange(0), sends_dry.exchange(0),
-+                 sends_wet.exchange(0), stereo_pairs, stereo_mid_side, max_depth, dropped_packets);
++                 sends_wet.exchange(0), stereo_pairs, stereo_mid_side, reverb_frames, max_depth,
++                 dropped_packets);
 +        stereo_pairs = 0;
 +        stereo_mid_side = 0;
++        reverb_frames = 0;
 +        max_depth = 0;
 +        dropped_packets = 0;
 +        u32 sharp = 0, mid = 0, wide = 0;
@@ -2240,6 +2482,10 @@ index 0000000..0ed1229
 +        buf.clear();
 +    }
 +    scratch_placement.clear();
++    scratch_has_reverb = false;
++    for (auto& rb : scratch_reverb) {
++        rb.assign(frames, 0.0f);
++    }
 +
 +    u32 written = 0;
 +    {
@@ -2258,6 +2504,21 @@ index 0000000..0ed1229
 +                    buf[written + n] = src < avail ? e.samples[src] : 0.0f;
 +                }
 +                scratch_placement[e.key] = e.placement; // latest position in the pass
++            }
++            if (p.has_reverb) {
++                scratch_has_reverb = true;
++                for (u32 c = 0; c < 6; ++c) {
++                    const auto& rsrc = p.reverb[c];
++                    const u32 avail = static_cast<u32>(rsrc.size());
++                    if (avail == 0) {
++                        continue;
++                    }
++                    auto& rdst = scratch_reverb[c];
++                    for (u32 n = 0; n < take; ++n) {
++                        const u32 src = head_offset + n;
++                        rdst[written + n] = src < avail ? rsrc[src] : 0.0f;
++                    }
++                }
 +            }
 +            written += take;
 +            head_offset += take;
@@ -2312,13 +2573,20 @@ index 0000000..0ed1229
 +    std::erase_if(scratch, [this](const auto& kv) { return !scratch_placement.contains(kv.first); });
 +}
 +
++std::span<const f32> ObjectBus::LastReverbChannel(u32 channel) const {
++    if (!scratch_has_reverb || channel >= 6) {
++        return {};
++    }
++    return scratch_reverb[channel];
++}
++
 +} // namespace AudioCore::Spatial
 diff --git a/src/audio_core/spatial/object_bus.h b/src/audio_core/spatial/object_bus.h
 new file mode 100644
-index 0000000..8ddfd70
+index 0000000..0d482c0
 --- /dev/null
 +++ b/src/audio_core/spatial/object_bus.h
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,180 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -2429,11 +2697,17 @@ index 0000000..8ddfd70
 +
 +    // ---- producer (audio renderer DSP thread) ----
 +    void Write(u32 voice_id, std::span<const s32> mix_samples);
++    /// Taps a channel (0..5 = FL FR FC LFE SL SR) of a wet-only reverb return bus (e.g. TotK
++    /// Mix 8) for 3D overhead Atmos reverb, sample-aligned with the object packet stream.
++    void AccumulateReverb(u32 channel, std::span<const s32> mix_samples, f32 gain);
 +    void EndFrame(u32 session_id, u32 sample_count);
 +
 +    // ---- consumer (spatial sink render thread) ----
 +    void Render(u32 frames, u32 sample_rate,
 +                const std::function<void(const ObjectBlock&)>& emit) override;
++    /// Wet reverb audio popped during the most recent Render() call (consumer-thread only).
++    /// Returns an empty span if no wet reverb arrived this pass.
++    std::span<const f32> LastReverbChannel(u32 channel) const;
 +
 +private:
 +    struct Entry {
@@ -2444,6 +2718,8 @@ index 0000000..8ddfd70
 +    };
 +    struct Packet {
 +        std::vector<Entry> entries;
++        std::array<std::vector<f32>, 6> reverb;
++        bool has_reverb{false};
 +        u32 frames{};
 +    };
 +
@@ -2472,6 +2748,7 @@ index 0000000..8ddfd70
 +    std::atomic<u64> sends_wet{};
 +    u64 stereo_pairs{};
 +    u64 stereo_mid_side{};
++    u64 reverb_frames{};
 +    std::atomic<bool> enabled{true};
 +    std::atomic<int> toggle_cue{0};
 +    std::atomic<int> cycle_requests{0};
@@ -2485,6 +2762,8 @@ index 0000000..8ddfd70
 +
 +    std::unordered_map<u64, std::vector<f32>> scratch; // consumer-thread only
 +    std::unordered_map<u64, Placement> scratch_placement;
++    std::array<std::vector<f32>, 6> scratch_reverb;
++    bool scratch_has_reverb{false};
 +};
 +
 +} // namespace AudioCore::Spatial
@@ -2696,10 +2975,10 @@ index c7141fd..9460d7e 100644
      std::array<uint64_t, 8> args;
 diff --git a/src/core/hle/kernel/svc/svc_totk_spatial.cpp b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
 new file mode 100644
-index 0000000..8ee4ae1
+index 0000000..d340106
 --- /dev/null
 +++ b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
-@@ -0,0 +1,1257 @@
+@@ -0,0 +1,1261 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -2821,11 +3100,13 @@ index 0000000..8ee4ae1
 +
 +struct Point {
 +    AudioCore::Spatial::Position local{};
++    std::array<f32, 3> world_local{};
 +    f32 distance{};
 +    Clock::time_point time{};
 +    // Every distinct emitter point of this update (an entry can have several, e.g. two
 +    // waterfalls of one sound). Nearest first is not guaranteed.
 +    std::array<AudioCore::Spatial::Position, AudioCore::Spatial::MaxPlacementPoints> pts{};
++    std::array<std::array<f32, 3>, AudioCore::Spatial::MaxPlacementPoints> world_pts{};
 +    std::array<f32, AudioCore::Spatial::MaxPlacementPoints> pts_dist{};
 +    u32 n{0};
 +    u64 emitter_matrix{}; // diagnostics: emitter 3x4 matrix the point came from (x3)
@@ -2833,13 +3114,15 @@ index 0000000..8ee4ae1
 +};
 +
 +/// Adds a point to `p`, merging near-duplicates and keeping the nearest MaxPlacementPoints.
-+void AddPoint(Point& p, const AudioCore::Spatial::Position& pos, f32 dist) {
++void AddPoint(Point& p, const AudioCore::Spatial::Position& pos, const std::array<f32, 3>& world,
++              f32 dist) {
 +    constexpr f32 merge_sq = 0.75f * 0.75f;
 +    for (u32 i = 0; i < p.n; ++i) {
 +        const f32 dx = p.pts[i][0] - pos[0], dy = p.pts[i][1] - pos[1], dz = p.pts[i][2] - pos[2];
 +        if (dx * dx + dy * dy + dz * dz < merge_sq) {
 +            if (dist < p.pts_dist[i]) {
 +                p.pts[i] = pos;
++                p.world_pts[i] = world;
 +                p.pts_dist[i] = dist;
 +            }
 +            return;
@@ -2847,6 +3130,7 @@ index 0000000..8ee4ae1
 +    }
 +    if (p.n < p.pts.size()) {
 +        p.pts[p.n] = pos;
++        p.world_pts[p.n] = world;
 +        p.pts_dist[p.n] = dist;
 +        ++p.n;
 +        return;
@@ -2859,6 +3143,7 @@ index 0000000..8ee4ae1
 +    }
 +    if (dist < p.pts_dist[far]) {
 +        p.pts[far] = pos;
++        p.world_pts[far] = world;
 +        p.pts_dist[far] = dist;
 +    }
 +}
@@ -3015,6 +3300,7 @@ index 0000000..8ee4ae1
 +    if (now - p.time > std::chrono::milliseconds(5)) {
 +        p = Point{};
 +        p.local = local;
++        p.world_local = e;
 +        p.distance = dist;
 +        p.time = now;
 +        p.emitter_matrix = ctx.r[3];
@@ -3025,9 +3311,10 @@ index 0000000..8ee4ae1
 +        p.regs[30] = ctx.sp;
 +    } else if (dist < p.distance) {
 +        p.local = local;
++        p.world_local = e;
 +        p.distance = dist;
 +    }
-+    AddPoint(p, local, dist);
++    AddPoint(p, local, e, dist);
 +}
 +
 +/// Diagnostics: find a fixed pointer path sound -> ... -> emitter matrix, so positions can be read
@@ -3119,13 +3406,15 @@ index 0000000..8ee4ae1
 +    if (now - p.time > std::chrono::milliseconds(5)) {
 +        p = Point{};
 +        p.local = local;
++        p.world_local = e;
 +        p.distance = dist;
 +        p.time = now;
 +    } else if (dist < p.distance) {
 +        p.local = local;
++        p.world_local = e;
 +        p.distance = dist;
 +    }
-+    AddPoint(p, local, dist);
++    AddPoint(p, local, e, dist);
 +}
 +
 +/// Fallback position for sounds whose contributor entries never reached the point hook: follow the
@@ -3352,28 +3641,43 @@ index 0000000..8ee4ae1
 +    {
 +        const auto now = Clock::now();
 +        std::scoped_lock lk{g_points_mutex};
++        const bool fresh_cam = now - g_camera.time < std::chrono::milliseconds(250);
 +        for (u32 i = 0; i < count; ++i) {
 +            const u64 e = mem.Read64(entries + 8ull * i);
 +            if (e == 0 || (mem.Read8(e) & 1) == 0) {
 +                continue; // inactive contributor
 +            }
 +            const auto it = g_points.find(e);
-+            if (it == g_points.end() || now - it->second.time > std::chrono::milliseconds(250)) {
++            if (it == g_points.end() || now - it->second.time > std::chrono::milliseconds(500)) {
 +                continue;
 +            }
-+            const Point& ep = it->second;
++            Point ep = it->second;
++            // If HookPoint skipped a beat (e.g. occlusion/slow tick/hitch), re-project the cached
++            // world coordinates against the live camera so turning never lags or drops the sound.
++            if (fresh_cam && now - ep.time > std::chrono::milliseconds(35)) {
++                const auto reproject = [&](const std::array<f32, 3>& w, f32& dist_out) {
++                    const std::array<f32, 3> d{w[0] - g_camera.pos[0], w[1] - g_camera.pos[1],
++                                               w[2] - g_camera.pos[2]};
++                    dist_out = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
++                    return ToListener(g_camera.m, d);
++                };
++                ep.local = reproject(ep.world_local, ep.distance);
++                for (u32 k = 0; k < ep.n; ++k) {
++                    ep.pts[k] = reproject(ep.world_pts[k], ep.pts_dist[k]);
++                }
++            }
 +            if (!have || ep.distance < best.distance) {
 +                const Point keep = best;
 +                best = ep;
 +                best_entry = e;
 +                // carry over points already merged from other entries
 +                for (u32 k = 0; have && k < keep.n; ++k) {
-+                    AddPoint(best, keep.pts[k], keep.pts_dist[k]);
++                    AddPoint(best, keep.pts[k], keep.world_pts[k], keep.pts_dist[k]);
 +                }
 +                have = true;
 +            } else {
 +                for (u32 k = 0; k < ep.n; ++k) {
-+                    AddPoint(best, ep.pts[k], ep.pts_dist[k]);
++                    AddPoint(best, ep.pts[k], ep.world_pts[k], ep.pts_dist[k]);
 +                }
 +            }
 +            diag_point = ep;
@@ -3586,13 +3890,12 @@ index 0000000..8ee4ae1
 +                j.reason = "surround";
 +            }
 +        }
-+        // TotK uses 32 angular bins (bins == 32) for terrain/foliage field washes (grass, leaves,
-+        // ambient wind) whose probe points shift across cells as you walk, and 64 bins for
-+        // discrete world emitters (waterfalls, rivers, birds, crickets, torches). Leaving 32-bin
-+        // multi-emitter field washes in TotK's native 5.1 pan avoids both swirling and diffuse
-+        // overhead coloration while keeping every discrete sound in full 3D.
++        // TotK uses 32 angular bins (bins == 32) with 3-4 shifting probes for terrain/foliage
++        // field washes (grass, leaves, ambient wind) and 64 bins for discrete world emitters
++        // (waterfalls, rivers, birds, crickets, torches). Requiring >= 3 points avoids latching
++        // 2-emitter discrete sources (e.g. a pair of braziers) while catching all foliage washes.
 +        if (best_bins == 32) {
-+            if (best.n >= 2) {
++            if (best.n >= 3) {
 +                j.field_ambience = true;
 +                ++g_stats.b32_field;
 +            } else {
@@ -3638,32 +3941,12 @@ index 0000000..8ee4ae1
 +        // Multichannel (> 2 ch) or disabled stereo stays in TotK's native 5.1 bed.
 +        // 2-channel stereo sounds (rivers, waterfalls, fires, shrines) are decoded back to clean
 +        // L/R in ObjectBus::EndFrame and placed as a true 3D stereo pair (zero all-pass phasing).
++        // Wide mono sounds also stay in the spatial pipeline (routed smoothly to the 7.1.4 bed in
++        // hybrid mode via placement.wide + full-arc synthesis) so close-up sources like braziers
++        // never pop out to vanilla 5.1 as you walk past them.
 +        if (channels > 2 || (channels == 2 && !stereo_on)) {
 +            hand_back = true;
 +            ++g_stats.stereo_kept;
-+        }
-+        // Wide ground-level MONO area sounds (e.g. a mono river layer spanning 9+ bins across the
-+        // horizon with no overhead height): TotK's 64-bin panner renders them seamlessly without
-+        // discrete lobe gaps. Wide STEREO sounds (channels == 2) and overhead wide sounds
-+        // (el >= 10 deg, tall waterfalls) stay in our spatial pipeline.
-+        if (!hand_back && channels == 1 && field_ambience_on && placement.wide) {
-+            f32 max_el = -90.0f;
-+            if (best.n > 0) {
-+                for (u32 k = 0; k < best.n; ++k) {
-+                    const auto& pt = best.pts[k];
-+                    const f32 hz = std::sqrt(pt[0] * pt[0] + pt[2] * pt[2]);
-+                    const f32 el_deg = std::atan2(pt[1], std::max(hz, 1e-4f)) * 57.2958f;
-+                    max_el = std::max(max_el, el_deg);
-+                }
-+            } else {
-+                const auto& pt = best.local;
-+                const f32 hz = std::sqrt(pt[0] * pt[0] + pt[2] * pt[2]);
-+                max_el = std::atan2(pt[1], std::max(hz, 1e-4f)) * 57.2958f;
-+            }
-+            if (max_el < 10.0f) {
-+                hand_back = true;
-+                ++g_stats.wide_ground;
-+            }
 +        }
 +        if ((field_ambience_on && j.field_ambience) || (handback_on && j.vanilla)) {
 +            hand_back = true;

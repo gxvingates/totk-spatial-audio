@@ -108,11 +108,17 @@ public:
 
     // ---- producer (audio renderer DSP thread) ----
     void Write(u32 voice_id, std::span<const s32> mix_samples);
+    /// Taps a channel (0..5 = FL FR FC LFE SL SR) of a wet-only reverb return bus (e.g. TotK
+    /// Mix 8) for 3D overhead Atmos reverb, sample-aligned with the object packet stream.
+    void AccumulateReverb(u32 channel, std::span<const s32> mix_samples, f32 gain);
     void EndFrame(u32 session_id, u32 sample_count);
 
     // ---- consumer (spatial sink render thread) ----
     void Render(u32 frames, u32 sample_rate,
                 const std::function<void(const ObjectBlock&)>& emit) override;
+    /// Wet reverb audio popped during the most recent Render() call (consumer-thread only).
+    /// Returns an empty span if no wet reverb arrived this pass.
+    std::span<const f32> LastReverbChannel(u32 channel) const;
 
 private:
     struct Entry {
@@ -123,6 +129,8 @@ private:
     };
     struct Packet {
         std::vector<Entry> entries;
+        std::array<std::vector<f32>, 6> reverb;
+        bool has_reverb{false};
         u32 frames{};
     };
 
@@ -151,6 +159,7 @@ private:
     std::atomic<u64> sends_wet{};
     u64 stereo_pairs{};
     u64 stereo_mid_side{};
+    u64 reverb_frames{};
     std::atomic<bool> enabled{true};
     std::atomic<int> toggle_cue{0};
     std::atomic<int> cycle_requests{0};
@@ -164,6 +173,8 @@ private:
 
     std::unordered_map<u64, std::vector<f32>> scratch; // consumer-thread only
     std::unordered_map<u64, Placement> scratch_placement;
+    std::array<std::vector<f32>, 6> scratch_reverb;
+    bool scratch_has_reverb{false};
 };
 
 } // namespace AudioCore::Spatial

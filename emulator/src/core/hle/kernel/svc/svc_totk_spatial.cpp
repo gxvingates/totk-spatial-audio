@@ -119,11 +119,13 @@ const Layout* LayoutFor(u32 imm) {
 
 struct Point {
     AudioCore::Spatial::Position local{};
+    std::array<f32, 3> world_local{};
     f32 distance{};
     Clock::time_point time{};
     // Every distinct emitter point of this update (an entry can have several, e.g. two
     // waterfalls of one sound). Nearest first is not guaranteed.
     std::array<AudioCore::Spatial::Position, AudioCore::Spatial::MaxPlacementPoints> pts{};
+    std::array<std::array<f32, 3>, AudioCore::Spatial::MaxPlacementPoints> world_pts{};
     std::array<f32, AudioCore::Spatial::MaxPlacementPoints> pts_dist{};
     u32 n{0};
     u64 emitter_matrix{}; // diagnostics: emitter 3x4 matrix the point came from (x3)
@@ -131,13 +133,15 @@ struct Point {
 };
 
 /// Adds a point to `p`, merging near-duplicates and keeping the nearest MaxPlacementPoints.
-void AddPoint(Point& p, const AudioCore::Spatial::Position& pos, f32 dist) {
+void AddPoint(Point& p, const AudioCore::Spatial::Position& pos, const std::array<f32, 3>& world,
+              f32 dist) {
     constexpr f32 merge_sq = 0.75f * 0.75f;
     for (u32 i = 0; i < p.n; ++i) {
         const f32 dx = p.pts[i][0] - pos[0], dy = p.pts[i][1] - pos[1], dz = p.pts[i][2] - pos[2];
         if (dx * dx + dy * dy + dz * dz < merge_sq) {
             if (dist < p.pts_dist[i]) {
                 p.pts[i] = pos;
+                p.world_pts[i] = world;
                 p.pts_dist[i] = dist;
             }
             return;
@@ -145,6 +149,7 @@ void AddPoint(Point& p, const AudioCore::Spatial::Position& pos, f32 dist) {
     }
     if (p.n < p.pts.size()) {
         p.pts[p.n] = pos;
+        p.world_pts[p.n] = world;
         p.pts_dist[p.n] = dist;
         ++p.n;
         return;
@@ -157,6 +162,7 @@ void AddPoint(Point& p, const AudioCore::Spatial::Position& pos, f32 dist) {
     }
     if (dist < p.pts_dist[far]) {
         p.pts[far] = pos;
+        p.world_pts[far] = world;
         p.pts_dist[far] = dist;
     }
 }
@@ -313,6 +319,7 @@ void HookPoint(Core::System& system, const Layout& L, ThreadContext& ctx) {
     if (now - p.time > std::chrono::milliseconds(5)) {
         p = Point{};
         p.local = local;
+        p.world_local = e;
         p.distance = dist;
         p.time = now;
         p.emitter_matrix = ctx.r[3];
@@ -323,9 +330,10 @@ void HookPoint(Core::System& system, const Layout& L, ThreadContext& ctx) {
         p.regs[30] = ctx.sp;
     } else if (dist < p.distance) {
         p.local = local;
+        p.world_local = e;
         p.distance = dist;
     }
-    AddPoint(p, local, dist);
+    AddPoint(p, local, e, dist);
 }
 
 /// Diagnostics: find a fixed pointer path sound -> ... -> emitter matrix, so positions can be read
@@ -417,13 +425,15 @@ void HookListener2(Core::System& system, const Listener2Site& S, ThreadContext& 
     if (now - p.time > std::chrono::milliseconds(5)) {
         p = Point{};
         p.local = local;
+        p.world_local = e;
         p.distance = dist;
         p.time = now;
     } else if (dist < p.distance) {
         p.local = local;
+        p.world_local = e;
         p.distance = dist;
     }
-    AddPoint(p, local, dist);
+    AddPoint(p, local, e, dist);
 }
 
 /// Fallback position for sounds whose contributor entries never reached the point hook: follow the
@@ -650,28 +660,43 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
     {
         const auto now = Clock::now();
         std::scoped_lock lk{g_points_mutex};
+        const bool fresh_cam = now - g_camera.time < std::chrono::milliseconds(250);
         for (u32 i = 0; i < count; ++i) {
             const u64 e = mem.Read64(entries + 8ull * i);
             if (e == 0 || (mem.Read8(e) & 1) == 0) {
                 continue; // inactive contributor
             }
             const auto it = g_points.find(e);
-            if (it == g_points.end() || now - it->second.time > std::chrono::milliseconds(250)) {
+            if (it == g_points.end() || now - it->second.time > std::chrono::milliseconds(500)) {
                 continue;
             }
-            const Point& ep = it->second;
+            Point ep = it->second;
+            // If HookPoint skipped a beat (e.g. occlusion/slow tick/hitch), re-project the cached
+            // world coordinates against the live camera so turning never lags or drops the sound.
+            if (fresh_cam && now - ep.time > std::chrono::milliseconds(35)) {
+                const auto reproject = [&](const std::array<f32, 3>& w, f32& dist_out) {
+                    const std::array<f32, 3> d{w[0] - g_camera.pos[0], w[1] - g_camera.pos[1],
+                                               w[2] - g_camera.pos[2]};
+                    dist_out = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                    return ToListener(g_camera.m, d);
+                };
+                ep.local = reproject(ep.world_local, ep.distance);
+                for (u32 k = 0; k < ep.n; ++k) {
+                    ep.pts[k] = reproject(ep.world_pts[k], ep.pts_dist[k]);
+                }
+            }
             if (!have || ep.distance < best.distance) {
                 const Point keep = best;
                 best = ep;
                 best_entry = e;
                 // carry over points already merged from other entries
                 for (u32 k = 0; have && k < keep.n; ++k) {
-                    AddPoint(best, keep.pts[k], keep.pts_dist[k]);
+                    AddPoint(best, keep.pts[k], keep.world_pts[k], keep.pts_dist[k]);
                 }
                 have = true;
             } else {
                 for (u32 k = 0; k < ep.n; ++k) {
-                    AddPoint(best, ep.pts[k], ep.pts_dist[k]);
+                    AddPoint(best, ep.pts[k], ep.world_pts[k], ep.pts_dist[k]);
                 }
             }
             diag_point = ep;
@@ -884,13 +909,12 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
                 j.reason = "surround";
             }
         }
-        // TotK uses 32 angular bins (bins == 32) for terrain/foliage field washes (grass, leaves,
-        // ambient wind) whose probe points shift across cells as you walk, and 64 bins for
-        // discrete world emitters (waterfalls, rivers, birds, crickets, torches). Leaving 32-bin
-        // multi-emitter field washes in TotK's native 5.1 pan avoids both swirling and diffuse
-        // overhead coloration while keeping every discrete sound in full 3D.
+        // TotK uses 32 angular bins (bins == 32) with 3-4 shifting probes for terrain/foliage
+        // field washes (grass, leaves, ambient wind) and 64 bins for discrete world emitters
+        // (waterfalls, rivers, birds, crickets, torches). Requiring >= 3 points avoids latching
+        // 2-emitter discrete sources (e.g. a pair of braziers) while catching all foliage washes.
         if (best_bins == 32) {
-            if (best.n >= 2) {
+            if (best.n >= 3) {
                 j.field_ambience = true;
                 ++g_stats.b32_field;
             } else {
@@ -936,32 +960,12 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
         // Multichannel (> 2 ch) or disabled stereo stays in TotK's native 5.1 bed.
         // 2-channel stereo sounds (rivers, waterfalls, fires, shrines) are decoded back to clean
         // L/R in ObjectBus::EndFrame and placed as a true 3D stereo pair (zero all-pass phasing).
+        // Wide mono sounds also stay in the spatial pipeline (routed smoothly to the 7.1.4 bed in
+        // hybrid mode via placement.wide + full-arc synthesis) so close-up sources like braziers
+        // never pop out to vanilla 5.1 as you walk past them.
         if (channels > 2 || (channels == 2 && !stereo_on)) {
             hand_back = true;
             ++g_stats.stereo_kept;
-        }
-        // Wide ground-level MONO area sounds (e.g. a mono river layer spanning 9+ bins across the
-        // horizon with no overhead height): TotK's 64-bin panner renders them seamlessly without
-        // discrete lobe gaps. Wide STEREO sounds (channels == 2) and overhead wide sounds
-        // (el >= 10 deg, tall waterfalls) stay in our spatial pipeline.
-        if (!hand_back && channels == 1 && field_ambience_on && placement.wide) {
-            f32 max_el = -90.0f;
-            if (best.n > 0) {
-                for (u32 k = 0; k < best.n; ++k) {
-                    const auto& pt = best.pts[k];
-                    const f32 hz = std::sqrt(pt[0] * pt[0] + pt[2] * pt[2]);
-                    const f32 el_deg = std::atan2(pt[1], std::max(hz, 1e-4f)) * 57.2958f;
-                    max_el = std::max(max_el, el_deg);
-                }
-            } else {
-                const auto& pt = best.local;
-                const f32 hz = std::sqrt(pt[0] * pt[0] + pt[2] * pt[2]);
-                max_el = std::atan2(pt[1], std::max(hz, 1e-4f)) * 57.2958f;
-            }
-            if (max_el < 10.0f) {
-                hand_back = true;
-                ++g_stats.wide_ground;
-            }
         }
         if ((field_ambience_on && j.field_ambience) || (handback_on && j.vanilla)) {
             hand_back = true;

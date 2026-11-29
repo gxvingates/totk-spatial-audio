@@ -24,6 +24,8 @@ rem                                   go back to TotK's own pan; 0 = always posi
 rem   EDEN_SPATIAL_REAR_SPREAD        0-1, blend sounds behind you into TotK's own mix
 rem   EDEN_SPATIAL_SURROUND_BACK      0-0.5, share of 5.1 bed surrounds sent to 7.1 BackLeft/Right
 rem                                   (0.30 matches ITU 5.1 +-110 deg; 0 = sides only)
+rem   EDEN_SPATIAL_REVERB_HEIGHT      0-1.5, wet gain of TotK's reverb bus fed to the 4 Atmos
+rem                                   overhead channels (TFL/TFR/TBL/TBR); 0 = ear-level only
 rem   Objects mode only:
 rem   EDEN_SPATIAL_OBJECT_DISTANCE    object distance in meters (1 sounded best on headphones)
 rem   EDEN_SPATIAL_REAR_EQ            headphone rear-tone compensation, dB (0 on speakers)
@@ -37,6 +39,7 @@ set EDEN_SPATIAL_NEAR=0.75
 set EDEN_SPATIAL_HANDBACK=0
 set EDEN_SPATIAL_REAR_SPREAD=0
 set EDEN_SPATIAL_SURROUND_BACK=0.30
+set EDEN_SPATIAL_REVERB_HEIGHT=0.45
 set EDEN_SPATIAL_OBJECT_DISTANCE=1
 set EDEN_SPATIAL_REAR_EQ=3
 if not defined TOTK_GAME set "TOTK_GAME=C:\Games\TotK.xci"

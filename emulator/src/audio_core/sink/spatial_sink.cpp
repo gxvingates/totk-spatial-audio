@@ -246,6 +246,86 @@ private:
     f32 last_db{-100.0f};
 };
 
+/// 3D overhead Atmos reverb renderer for TotK's dedicated wet reverb return bus (Mix 8).
+/// Feeds the four Atmos ceiling channels (TFL/TFR/TBL/TBR) with mutually-prime pure delays
+/// (17 / 23 / 29 / 37 ms at 48 kHz) so ceiling reflections stay completely uncorrelated from
+/// the ear-level reverb bed and from each other, plus gentle air-absorption filtering
+/// (180 Hz HP / 5.5 kHz LP) for a clean, cavernous overhead canopy with zero metallic ringing.
+class CeilingReverb {
+public:
+    CeilingReverb() {
+        static constexpr std::array<std::size_t, 4> delays{816, 1104, 1392, 1776};
+        for (std::size_t c = 0; c < 4; ++c) {
+            ch[c].buf.assign(delays[c], 0.0f);
+        }
+    }
+
+    void Reset() {
+        if (!dirty) {
+            return;
+        }
+        for (auto& c : ch) {
+            std::fill(c.buf.begin(), c.buf.end(), 0.0f);
+            c.pos = 0;
+            c.hp_x = 0.0f;
+            c.hp_y = 0.0f;
+            c.lp_y = 0.0f;
+        }
+        dirty = false;
+    }
+
+    void Mix(std::span<const f32> fl, std::span<const f32> fr, std::span<const f32> fc,
+             std::span<const f32> sl, std::span<const f32> sr, f32 gain, f32* tfl_out, f32* tfr_out,
+             f32* tbl_out, f32* tbr_out, u32 frames) {
+        const bool has_in = !fl.empty() || !fr.empty() || !fc.empty() || !sl.empty() || !sr.empty();
+        if (!has_in && !dirty) {
+            return;
+        }
+        if (has_in) {
+            dirty = true;
+        }
+        constexpr f32 hp_a = 0.9767f; // ~180 Hz 1-pole high-pass @ 48 kHz
+        constexpr f32 lp_a = 0.5130f; // ~5.5 kHz 1-pole low-pass @ 48 kHz
+        std::array<f32*, 4> outs{tfl_out, tfr_out, tbl_out, tbr_out};
+        for (u32 n = 0; n < frames; ++n) {
+            const f32 s_fl = n < fl.size() ? fl[n] : 0.0f;
+            const f32 s_fr = n < fr.size() ? fr[n] : 0.0f;
+            const f32 s_fc = n < fc.size() ? fc[n] : 0.0f;
+            const f32 s_sl = n < sl.size() ? sl[n] : 0.0f;
+            const f32 s_sr = n < sr.size() ? sr[n] : 0.0f;
+            const std::array<f32, 4> in{
+                (s_fl + 0.35f * s_fc + 0.25f * s_sl) * 0.9186f, // TFL
+                (s_fr + 0.35f * s_fc + 0.25f * s_sr) * 0.9186f, // TFR
+                (s_sl + 0.25f * s_fl) * 0.9701f,                // TBL
+                (s_sr + 0.25f * s_fr) * 0.9701f,                // TBR
+            };
+            for (std::size_t c = 0; c < 4; ++c) {
+                auto& st = ch[c];
+                const f32 x = in[c];
+                const f32 hp = hp_a * (st.hp_y + x - st.hp_x);
+                st.hp_x = x;
+                st.hp_y = hp;
+                st.lp_y += lp_a * (hp - st.lp_y);
+                const f32 delayed = st.buf[st.pos];
+                st.buf[st.pos] = st.lp_y;
+                st.pos = st.pos + 1 == st.buf.size() ? 0 : st.pos + 1;
+                outs[c][n] += delayed * gain;
+            }
+        }
+    }
+
+private:
+    struct Channel {
+        std::vector<f32> buf;
+        std::size_t pos{};
+        f32 hp_x{0.0f};
+        f32 hp_y{0.0f};
+        f32 lp_y{0.0f};
+    };
+    std::array<Channel, 4> ch;
+    bool dirty{false};
+};
+
 class SpatialSinkStream final : public SinkStream {
 public:
     SpatialSinkStream(Host& host, StreamType type_, u32 system_channels_, ComPtr<IMMDevice> device_,
@@ -342,11 +422,18 @@ public:
         if (const char* sb = std::getenv("EDEN_SPATIAL_SURROUND_BACK")) {
             surround_back = std::clamp(static_cast<f32>(std::atof(sb)), 0.0f, 0.5f);
         }
+        //   EDEN_SPATIAL_REVERB_HEIGHT=g  0..1.5, wet gain of TotK's dedicated reverb bus (Mix 8)
+        //                                 fed into the 4 overhead Atmos channels (TFL/TFR/TBL/TBR)
+        //                                 with prime pure-delay decorrelation (0 disables).
+        if (const char* rh = std::getenv("EDEN_SPATIAL_REVERB_HEIGHT")) {
+            reverb_height = std::clamp(static_cast<f32>(std::atof(rh)), 0.0f, 1.5f);
+        }
         if (owns_objects) {
             LOG_INFO(Audio_Sink,
                      "Spatial: height crossover {:.0f} deg, decorrelation {:.2f}, rear width "
-                     "{:.2f}, near radius {:.2f} m, surround back {:.2f}",
-                     height_crossover, decorrelation, rear_width, near_radius, surround_back);
+                     "{:.2f}, near radius {:.2f} m, surround back {:.2f}, reverb height {:.2f}",
+                     height_crossover, decorrelation, rear_width, near_radius, surround_back,
+                     reverb_height);
         }
         if (owns_objects && (solo_objects || height_scale != 1.0f)) {
             LOG_INFO(Audio_Sink, "Spatial: demo mode, solo objects={} height x{}", solo_objects,
@@ -932,6 +1019,22 @@ private:
             }
         }
 
+        // 3D overhead Atmos reverb from TotK's dedicated wet reverb return bus (Mix 8).
+        // Feeds TFL/TFR/TBL/TBR (overflow_mix indices 7..10) with prime pure delays and air
+        // absorption. Stays audible in F7 (Spatial only) so overhead reverb can be heard solo;
+        // resets cleanly when F3 switches to Vanilla.
+        if (owns_objects && !paused && mode != Mode::Vanilla && reverb_height > 0.0f &&
+            source == &Spatial::ObjectBus::Get()) {
+            auto& bus = Spatial::ObjectBus::Get();
+            ceiling_reverb.Mix(bus.LastReverbChannel(0), bus.LastReverbChannel(1),
+                               bus.LastReverbChannel(2), bus.LastReverbChannel(4),
+                               bus.LastReverbChannel(5), reverb_height, &overflow_mix[7 * frames],
+                               &overflow_mix[8 * frames], &overflow_mix[9 * frames],
+                               &overflow_mix[10 * frames], frames);
+        } else {
+            ceiling_reverb.Reset();
+        }
+
         FlushOverflow(frames);
     }
 
@@ -1192,6 +1295,7 @@ private:
     std::unordered_map<u64, SmoothState> smoothed;
     u64 pass_counter{};
     std::unordered_map<u64, RearCompensation> rear_eq;
+    CeilingReverb ceiling_reverb;
     std::vector<Pending> pending;
     std::vector<s16> bed;
     std::vector<f32> overflow_mix;
@@ -1226,6 +1330,7 @@ private:
     f32 near_radius{0.75f};
     f32 vanilla_spread{1.0f};
     f32 surround_back{0.30f};
+    f32 reverb_height{0.45f};
     u64 passes{};
     u32 heartbeat{};
     u32 last_bed_sounds{};

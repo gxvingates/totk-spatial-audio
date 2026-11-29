@@ -280,6 +280,22 @@ void ObjectBus::Write(u32 voice_id, std::span<const s32> mix_samples) {
     building.entries.push_back(std::move(entry));
 }
 
+void ObjectBus::AccumulateReverb(u32 channel, std::span<const s32> mix_samples, f32 gain) {
+    if (channel >= 6 || gain == 0.0f || mix_samples.empty() ||
+        !enabled.load(std::memory_order_relaxed)) {
+        return;
+    }
+    auto& dst = building.reverb[channel];
+    if (dst.size() < mix_samples.size()) {
+        dst.resize(mix_samples.size(), 0.0f);
+    }
+    const f32 scale = gain * (1.0f / 32768.0f);
+    for (std::size_t i = 0; i < mix_samples.size(); ++i) {
+        dst[i] += static_cast<f32>(mix_samples[i]) * scale;
+    }
+    building.has_reverb = true;
+}
+
 void ObjectBus::EndFrame(u32 session_id, u32 sample_count) {
     // Only the first renderer session feeds the sink's object stream.
     if (session_id != 0) {
@@ -288,6 +304,9 @@ void ObjectBus::EndFrame(u32 session_id, u32 sample_count) {
     }
     // Frames with no tagged voices still advance the timeline.
     building.frames = sample_count;
+    if (building.has_reverb) {
+        ++reverb_frames;
+    }
     // Mid/Side stereo decoding for paired 2-channel 3D sounds:
     // TotK encodes stereo 3D sounds as Mid (ch0: +L/+R) and Side (ch1: +L/-R) with negative mix
     // volumes on ch1. Decode back to exact studio L = 0.5*(M+S) and R = 0.5*(M-S) with exact
@@ -329,9 +348,8 @@ void ObjectBus::EndFrame(u32 session_id, u32 sample_count) {
             const bool is_ms = (vp0 != vanilla_pans.end() && vp0->second.mid_side) ||
                                (vp1 != vanilla_pans.end() && vp1->second.mid_side);
             if (!e1 || e0.samples.size() != e1->samples.size()) {
-                if (is_ms) {
-                    e0.placement.volume = 0.0f;
-                }
+                // Keep the primary Mid (0.5*(L+R)) channel audible as mono instead of muting it
+                // if its Side partner drops out for a single 5 ms frame.
                 continue;
             }
             ++stereo_pairs;
@@ -376,11 +394,14 @@ void ObjectBus::EndFrame(u32 session_id, u32 sample_count) {
         last_diag = now;
         LOG_INFO(Audio_Sink,
                  "Spatial bus 5s: placed voice-commands mono={} multichannel={}; object sends: "
-                 "dry replaced={} effect kept={}; stereo pairs={} (mid-side={}); queue max-depth={} dropped={}",
+                 "dry replaced={} effect kept={}; stereo pairs={} (mid-side={}); reverb-frames={}; "
+                 "queue max-depth={} dropped={}",
                  placed_mono.exchange(0), placed_multi.exchange(0), sends_dry.exchange(0),
-                 sends_wet.exchange(0), stereo_pairs, stereo_mid_side, max_depth, dropped_packets);
+                 sends_wet.exchange(0), stereo_pairs, stereo_mid_side, reverb_frames, max_depth,
+                 dropped_packets);
         stereo_pairs = 0;
         stereo_mid_side = 0;
+        reverb_frames = 0;
         max_depth = 0;
         dropped_packets = 0;
         u32 sharp = 0, mid = 0, wide = 0;
@@ -435,6 +456,10 @@ void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
         buf.clear();
     }
     scratch_placement.clear();
+    scratch_has_reverb = false;
+    for (auto& rb : scratch_reverb) {
+        rb.assign(frames, 0.0f);
+    }
 
     u32 written = 0;
     {
@@ -453,6 +478,21 @@ void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
                     buf[written + n] = src < avail ? e.samples[src] : 0.0f;
                 }
                 scratch_placement[e.key] = e.placement; // latest position in the pass
+            }
+            if (p.has_reverb) {
+                scratch_has_reverb = true;
+                for (u32 c = 0; c < 6; ++c) {
+                    const auto& rsrc = p.reverb[c];
+                    const u32 avail = static_cast<u32>(rsrc.size());
+                    if (avail == 0) {
+                        continue;
+                    }
+                    auto& rdst = scratch_reverb[c];
+                    for (u32 n = 0; n < take; ++n) {
+                        const u32 src = head_offset + n;
+                        rdst[written + n] = src < avail ? rsrc[src] : 0.0f;
+                    }
+                }
             }
             written += take;
             head_offset += take;
@@ -505,6 +545,13 @@ void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
 
     // Drop buffers of sounds that ended so the map doesn't grow without bound.
     std::erase_if(scratch, [this](const auto& kv) { return !scratch_placement.contains(kv.first); });
+}
+
+std::span<const f32> ObjectBus::LastReverbChannel(u32 channel) const {
+    if (!scratch_has_reverb || channel >= 6) {
+        return {};
+    }
+    return scratch_reverb[channel];
 }
 
 } // namespace AudioCore::Spatial
