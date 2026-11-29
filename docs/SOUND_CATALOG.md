@@ -29,11 +29,13 @@ Non-positional weather, sky, cavern, and elevated canopy layers (which Switch's 
 | **Depths Gloom Floor** | `(-80°, -15°)`, `(+80°, -15°)` | `Env_Miasma_Area_ms` | 2 | Steady low-ground gloom aura (eliminates 8-probe swirling and drop-in pops) |
 | **Biome Wind & Non-3D Forest Insects** | Wind: `(-90°, +25°)`, `(+90°, +25°)`<br>Insects: `(0°, +38°)` | `Env_FieldWind_Normal/Cold/Minus`, `Env_Miasma_OpeningField`, non-3D `Env_ForestInsect*` | 1–2 | Wide open elevated ambience |
 | **Teleport, Tower Blast-Off & Lightroot Pillars** | `(-45°, +60°)`, `(+45°, +60°)` | `Event_Demo_MapWarp*`, `MapWarp_Horse*`, `DmF_SY_Cannon_C15–C18*`, `Dm_CheckPoint_LightFall/Pillar/Shine*`, `Dm_ZonauShrineEntrance_Open` | 1–2 | Overhead warp beams, Skyview Tower ignition/launch/shoot, and Lightroot pillars |
-| **Skydive & Chasm Multi-Stem Orchestra** | Piano L/R: `±40°/+35°`, `±110°/+30°`, `±75°/+50°`, `±145°/+25°`<br>Flutes: `±40°/+52°`, Sax: `±30°/+30°`<br>Harp/Strings: `±75°/+25°`, Blowing: `±55°/+48°` | `BGM_SkyDive_*`, `BGM_DeepHoleDive_*` | 1–4 | True multi-stem Dolby Atmos mix placing TotK's separate live piano, flute, sax, string, and brass stems in 3D sky/chasm space |
+| **Skydive & Chasm Multi-Stem Orchestra** (`Tier 1`) | Piano L/R: `±40°/+35°`, `±110°/+30°`, `±75°/+50°`, `±145°/+25°`<br>Flutes: `±40°/+52°`, Sax: `±30°/+30°`<br>Harp/Strings: `±75°/+25°`, Blowing: `±55°/+48°` | `BGM_SkyDive_*`, `BGM_DeepHoleDive_*` | 1–4 | True multi-stem Dolby Atmos mix placing TotK's separate live piano, flute, sax, string, and brass stems in 3D sky/chasm space |
+| **Sky Islands, Overworld & Stable Stems** (`Tier 1`) | Sky Bass `±50°/+8°`, Sky Melody `±45°/+48°`<br>Field Part0/1 `±45°/+18°`, Part2/3 `±65°/+38°`<br>LocationOpen Main `±45°/+22°`, Sub `±50°/+48°` | `BGM_EnvSky_*`, `BGM_EnvField_*`, `BGM_LocationOpen_*`, `BGM_HorseInn_Ens*` | 2 | Separates low bass/core melodies from high floating harmonies & discovery chords |
+| **Tower Launch, Fanfares & Dragons** (`Tier 1`) | `±48°/+38°` (4ch adds `±125°/+32°`) | `BGM_DmF_SY_Cannon_*`, `BGM_Get*`, `BGM_Dragon*`, `BGM_Cumulonimbus*` | 2–4 | Enveloping overhead lift for Skyview Tower launches, item/heart fanfares, and dragons |
+| **All Other Stereo & 4ch Music** (`Tier 2`) | 2ch: `±45°/+18°`<br>4ch: `±45°/+18°`, `±130°/+22°` | All remaining `BGM_*` tracks (towns, shrines, battles, Depths, cutscenes) | 1–4 | Automatic catch-all covering all 1,009 BGM tracks via `EDEN_SPATIAL_MUSIC=2` (set `1` for stems/highlights only, `0` for vanilla 5.1 bed music) |
 
 ## 4. Kept Strictly on the Ear-Level Bed (Not Lifted Overhead)
-- **Music / BGM** (`Mix 1`, `BGM_*`)
-- **UI / Menus / Purah Pad** (`Sys_*`)
+- **UI / Menus / Purah Pad** (`Sys_*`, `PuruaPad_*`)
 - **Ground Foliage Underfoot (By Exact Name):** `Env_GrassShake_*`, `Env_BushShake` — always kept grounded and steady in the 5.1/7.1 bed so shifting terrain probes never swirl in the overworld or Depths
 - **Player Gear Noise:** `EquipmentNoise_*`
-- **6-Channel Subspace Bed:** `Env_Subspace_00` (6ch)
+- **6–8 Channel Pre-Baked Beds & Cutscenes:** `Env_Subspace_00` (6ch), `BGM_Cumulonimbus` (6ch), `BGM_AncientZoraFacility` (8ch), and native 5.1 story cutscenes (`Dm_BC_*`, `Dm_ED_*`)

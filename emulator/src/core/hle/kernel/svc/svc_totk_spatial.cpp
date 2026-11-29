@@ -209,6 +209,8 @@ struct DomeSpec {
 struct CachedAsset {
     std::string name;
     bool ground_foliage{false}; // Env_GrassShake* / Env_BushShake: always keep steady in 5.1 bed
+    bool is_bgm{false};
+    u8 bgm_tier{0}; // 1 = multi-stem / vertical highlight BGM, 2 = general stereo/4ch BGM
     DomeSpec dome_with_3d{};
     DomeSpec dome_no_3d{};
 };
@@ -216,7 +218,8 @@ std::unordered_map<u64, CachedAsset> g_asset_cache;
 std::unordered_map<std::string, u32> g_asset_diag;
 Clock::time_point g_asset_diag_logged{};
 
-DomeSpec ClassifyDome(std::string_view name, bool has_3d) {
+DomeSpec ClassifyDome(std::string_view name, bool has_3d, u8& bgm_tier_out) {
+    bgm_tier_out = 0;
     if (name.empty()) {
         return {};
     }
@@ -226,12 +229,15 @@ DomeSpec ClassifyDome(std::string_view name, bool has_3d) {
     const auto mono_dome = [](f32 az_deg, f32 el_deg) {
         return DomeSpec{1, 2, {DomeDir(az_deg, el_deg), DomeDir(-az_deg, el_deg), {}, {}}};
     };
-    // 1) Depths 4-channel underground cavern bed -> 4 independent dynamic overhead corner objects
-    if (name == "BaseNoise_UnderGrond_4ch") {
+    const auto quad_dome = [](f32 el_deg) {
         return DomeSpec{1,
                         4,
-                        {DomeDir(-45.0f, 35.0f), DomeDir(+45.0f, 35.0f), DomeDir(-135.0f, 35.0f),
-                         DomeDir(+135.0f, 35.0f)}};
+                        {DomeDir(-45.0f, el_deg), DomeDir(+45.0f, el_deg),
+                         DomeDir(-135.0f, el_deg), DomeDir(+135.0f, el_deg)}};
+    };
+    // 1) Depths 4-channel underground cavern bed -> 4 independent dynamic overhead corner objects
+    if (name == "BaseNoise_UnderGrond_4ch") {
+        return quad_dome(35.0f);
     }
     // Dungeon 4-corner base noise (separate mono streams per corner)
     if (name == "Env_BaseNoise_Dungeon_Front_L") {
@@ -312,41 +318,95 @@ DomeSpec ClassifyDome(std::string_view name, bool has_3d) {
         name.starts_with("DmF_SY_Cannon_C17_") || name.starts_with("DmF_SY_Cannon_C18_")) {
         return stereo_dome(45.0f, 60.0f);
     }
-    // 9) Skydive & Chasm Dive interactive multi-stem Atmos orchestra!
-    // TotK splits these scores into separate real instrument stems (Left/Right piano, flutes,
-    // sax, harp/cello, violas, blowing brass) — placing each stem in 3D space creates a true
-    // multi-stem Dolby Atmos sky/chasm mix.
-    if (name.starts_with("BGM_SkyDive_") || name.starts_with("BGM_DeepHoleDive_")) {
-        if (name.contains("_Pf_") && (name.contains("_L") || name.ends_with("IntroL"))) {
+    // 9) Tiered Atmos Music (covers all 1,009 BGM_* streams in TotK automatically!)
+    // Tier 1 (EDEN_SPATIAL_MUSIC >= 1): true multi-stem scores + vertical cinematic highlights.
+    // Tier 2 (EDEN_SPATIAL_MUSIC >= 2): all remaining stereo & 4-channel BGM tracks placed on a
+    // clean, wide front-elevated Atmos hall stage (keeping bass/melody strong in front).
+    if (name.starts_with("BGM_")) {
+        // 9a) Skydive & Chasm Dive multi-stem orchestra (43 stems)
+        if (name.starts_with("BGM_SkyDive_") || name.starts_with("BGM_DeepHoleDive_")) {
+            bgm_tier_out = 1;
+            if (name.contains("_Pf_") && (name.contains("_L") || name.ends_with("IntroL"))) {
+                return DomeSpec{1,
+                                4,
+                                {DomeDir(-40.0f, 35.0f), DomeDir(-110.0f, 30.0f),
+                                 DomeDir(-75.0f, 50.0f), DomeDir(-145.0f, 25.0f)}};
+            }
+            if (name.contains("_Pf_") && (name.contains("_R") || name.ends_with("IntroR"))) {
+                return DomeSpec{1,
+                                4,
+                                {DomeDir(+40.0f, 35.0f), DomeDir(+110.0f, 30.0f),
+                                 DomeDir(+75.0f, 50.0f), DomeDir(+145.0f, 25.0f)}};
+            }
+            if (name.contains("_Fl_")) {
+                return stereo_dome(40.0f, 52.0f);
+            }
+            if (name.contains("_Sax_")) {
+                return stereo_dome(30.0f, 30.0f);
+            }
+            if (name.contains("_Blowing_0")) {
+                return mono_dome(-55.0f, 48.0f);
+            }
+            if (name.contains("_Blowing_1")) {
+                return mono_dome(+55.0f, 48.0f);
+            }
+            if (name.contains("_HarpAndVc_") || name.contains("_Vla_") ||
+                name.contains("_Vn_BendDown") || name.contains("_Pizz")) {
+                return stereo_dome(75.0f, 25.0f);
+            }
+            return stereo_dome(50.0f, 35.0f);
+        }
+        // 9b) Sky Island multi-stem score (34 stems): bass wide & low, melody floating overhead
+        if (name.starts_with("BGM_EnvSky_")) {
+            bgm_tier_out = 1;
+            if (name.contains("_Bass_")) {
+                return stereo_dome(50.0f, 8.0f);
+            }
+            return stereo_dome(45.0f, 48.0f);
+        }
+        // 9c) Overworld / Cave multi-stem ambience music (122 stems): Part0/1 front, Part2/3 aloft
+        if (name.starts_with("BGM_EnvField_")) {
+            bgm_tier_out = 1;
+            if (name.contains("_Part2_") || name.contains("_Part3_")) {
+                return stereo_dome(65.0f, 38.0f);
+            }
+            return stereo_dome(45.0f, 18.0f);
+        }
+        // 9d) Region discovery chords (8 stems): Main wide front, Sub high shimmer
+        if (name.starts_with("BGM_LocationOpen_")) {
+            bgm_tier_out = 1;
+            if (name.contains("_Sub")) {
+                return stereo_dome(50.0f, 48.0f);
+            }
+            return stereo_dome(45.0f, 22.0f);
+        }
+        // 9e) Stable Trotters ensemble stems
+        if (name.starts_with("BGM_HorseInn_Ens")) {
+            bgm_tier_out = 1;
+            if (name.contains("Fl")) {
+                return stereo_dome(35.0f, 32.0f);
+            }
+            if (name.contains("Bodhran")) {
+                return stereo_dome(55.0f, 10.0f);
+            }
+            return stereo_dome(50.0f, 22.0f);
+        }
+        // 9f) Skyview Tower launch, Item/Heart fanfares, Dragons, Thunderhead Isles
+        if (name.starts_with("BGM_DmF_SY_Cannon_") || name.starts_with("BGM_Get") ||
+            name.starts_with("BGM_Dragon") || name.starts_with("BGM_Cumulonimbus")) {
+            bgm_tier_out = 1;
             return DomeSpec{1,
                             4,
-                            {DomeDir(-40.0f, 35.0f), DomeDir(-110.0f, 30.0f),
-                             DomeDir(-75.0f, 50.0f), DomeDir(-145.0f, 25.0f)}};
+                            {DomeDir(-48.0f, 38.0f), DomeDir(+48.0f, 38.0f),
+                             DomeDir(-125.0f, 32.0f), DomeDir(+125.0f, 32.0f)}};
         }
-        if (name.contains("_Pf_") && (name.contains("_R") || name.ends_with("IntroR"))) {
-            return DomeSpec{1,
-                            4,
-                            {DomeDir(+40.0f, 35.0f), DomeDir(+110.0f, 30.0f),
-                             DomeDir(+75.0f, 50.0f), DomeDir(+145.0f, 25.0f)}};
-        }
-        if (name.contains("_Fl_")) {
-            return stereo_dome(40.0f, 52.0f);
-        }
-        if (name.contains("_Sax_")) {
-            return stereo_dome(30.0f, 30.0f);
-        }
-        if (name.contains("_Blowing_0")) {
-            return mono_dome(-55.0f, 48.0f);
-        }
-        if (name.contains("_Blowing_1")) {
-            return mono_dome(+55.0f, 48.0f);
-        }
-        if (name.contains("_HarpAndVc_") || name.contains("_Vla_") ||
-            name.contains("_Vn_BendDown") || name.contains("_Pizz")) {
-            return stereo_dome(75.0f, 25.0f);
-        }
-        // LandingSoon / Outro stems
-        return stereo_dome(50.0f, 35.0f);
+        // 9g) Universal catch-all for ALL other stereo & 4-channel BGM tracks in TotK:
+        // clean wide front-elevated stage (+18 deg) for 2ch, elevated 4-corner dome for 4ch.
+        bgm_tier_out = 2;
+        return DomeSpec{1,
+                        4,
+                        {DomeDir(-45.0f, 18.0f), DomeDir(+45.0f, 18.0f),
+                         DomeDir(-130.0f, 22.0f), DomeDir(+130.0f, 22.0f)}};
     }
     return {};
 }
@@ -392,8 +452,11 @@ CachedAsset LookupAsset(Core::Memory::Memory& mem, u64 holder) {
                 if (ok && name.size() >= 2) {
                     res.ground_foliage =
                         name.starts_with("Env_GrassShake") || name.starts_with("Env_BushShake");
-                    res.dome_with_3d = ClassifyDome(name, true);
-                    res.dome_no_3d = ClassifyDome(name, false);
+                    res.is_bgm = name.starts_with("BGM_");
+                    u8 t1 = 0, t2 = 0;
+                    res.dome_with_3d = ClassifyDome(name, true, t1);
+                    res.dome_no_3d = ClassifyDome(name, false, t2);
+                    res.bgm_tier = std::max(t1, t2);
                     res.name = std::move(name);
                 }
             }
@@ -863,6 +926,13 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
         const char* v = std::getenv("EDEN_SPATIAL_CANOPY");
         return !v || v[0] != '0';
     }();
+    // EDEN_SPATIAL_MUSIC: 0 = vanilla 5.1 bed music, 1 = multi-stem & vertical highlights only,
+    // 2 (default) = full Atmos music covering all 1,009 BGM_* tracks (with custom 3D stem placement
+    // for SkyDive, DeepHoleDive, EnvSky, EnvField, LocationOpen, Tower Launch, Fanfares & Dragons).
+    static const int music_mode = [] {
+        const char* v = std::getenv("EDEN_SPATIAL_MUSIC");
+        return v ? std::clamp(std::atoi(v), 0, 2) : 2;
+    }();
     const auto record_asset_diag = [&](const char* route) {
         if (asset.name.empty()) {
             return;
@@ -968,7 +1038,9 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
             have = true;
         }
     }
-    const DomeSpec dome = canopy_on ? (have ? asset.dome_with_3d : asset.dome_no_3d) : DomeSpec{};
+    const bool allow_dome =
+        canopy_on && (!asset.is_bgm || (asset.bgm_tier > 0 && asset.bgm_tier <= music_mode));
+    const DomeSpec dome = allow_dome ? (have ? asset.dome_with_3d : asset.dome_no_3d) : DomeSpec{};
     if (!have && dome.mode == 0) {
         record_asset_diag(s3d != 0 ? "miss-3d" : "2d");
         if (s3d != 0) {
@@ -1499,7 +1571,14 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
             auto voice_placement = placement;
             voice_placement.serial = serial;
             voice_placement.count = 1;
-            voice_placement.position = dome.pos[c < 4 ? c : 0];
+            // If a symmetric stereo dome rule matched a 1-channel asset (e.g. mono BGM/SFX),
+            // center it horizontally at the rule's elevation instead of panning it left.
+            if (channels == 1 && std::abs(dome.pos[0][0] + dome.pos[1][0]) < 1e-2f &&
+                std::abs(dome.pos[0][0]) > 1e-2f) {
+                voice_placement.position = {0.0f, dome.pos[0][1], dome.pos[0][2]};
+            } else {
+                voice_placement.position = dome.pos[c < 4 ? c : 0];
+            }
             if (channels == 2 && ch_count == 2) {
                 voice_placement.stereo_role = c == 0 ? 1 : 2;
                 voice_placement.stereo_partner = ch_nodes[1 - c];
