@@ -34,7 +34,7 @@ rem                                       islands, tower launch, fanfares, drago
 rem                                   2 = full Atmos music covering all 1,009 BGM tracks (default)
 rem   Objects mode only:
 rem   EDEN_SPATIAL_OBJECT_DISTANCE    object distance in meters (1 sounded best on headphones)
-rem   EDEN_SPATIAL_REAR_EQ            headphone rear-tone compensation, dB (0 on speakers)
+rem   EDEN_SPATIAL_REAR_EQ            optional headphone rear-tone boost, dB (0 = off, default)
 set EDEN_SPATIAL_RENDER=hybrid
 set EDEN_SPATIAL_OBJECT_DB=0
 set EDEN_SPATIAL_HEIGHT_CROSSOVER=30
@@ -49,7 +49,7 @@ set EDEN_SPATIAL_REVERB_HEIGHT=0.45
 set EDEN_SPATIAL_CANOPY=1
 set EDEN_SPATIAL_MUSIC=2
 set EDEN_SPATIAL_OBJECT_DISTANCE=1
-set EDEN_SPATIAL_REAR_EQ=3
+set EDEN_SPATIAL_REAR_EQ=0
 if not defined TOTK_GAME set "TOTK_GAME=C:\Games\TotK.xci"
 if exist "%TOTK_GAME%" goto run
 echo Game not found: "%TOTK_GAME%"

@@ -510,10 +510,10 @@ index 184d4e5..0c29131 100644
          Settings::AudioEngine::Null,
 diff --git a/src/audio_core/sink/spatial_sink.cpp b/src/audio_core/sink/spatial_sink.cpp
 new file mode 100644
-index 0000000..19e1a85
+index 0000000..ec30307
 --- /dev/null
 +++ b/src/audio_core/sink/spatial_sink.cpp
-@@ -0,0 +1,1459 @@
+@@ -0,0 +1,1461 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -1402,9 +1402,11 @@ index 0000000..19e1a85
 +                (void)unstable; // spreading unstable sounds evenly sounded boxed in; see the hook
 +                // Wide decoded stereo sounds (rivers, large waterfalls) keep their decoded L/R
 +                // spread in the 7.1.4 bed (with zero all-pass phasing and full overhead lift).
-+                // Discrete single/localized stereo sources and overhead Atmos dome sounds
-+                // (canopy != 0: rain, thunder, sky wind, trees, 4ch Depths cavern) stay crisp,
-+                // zero-delay dynamic Atmos objects for clean spherical HRTF (zero boxiness).
++                // Overhead Atmos dome sounds:
++                //   canopy == 1: clean zero-delay dynamic Atmos objects (thunder, music, teleports,
++                //                sky wind, 4ch Depths cavern).
++                //   canopy == 2: clean zero-delay layered 7.1.4 static bed (broadband noise like
++                //                rain, tree canopies, blizzards) — avoids dynamic HRTF pinna notches.
 +                const bool wide_stereo =
 +                    b.canopy == 0 && b.stereo && (b.diffuse || b.spread > 0.2f);
 +                const f32 game_spread =
@@ -1423,7 +1425,7 @@ index 0000000..19e1a85
 +                                   (near_radius > 0.0f && len < near_radius)
 +                                       ? 1.0f - len / near_radius
 +                                       : 0.0f);
-+                if (rear_width > 0.0f && len > 1e-3f && pos[2] > 0.0f) {
++                if (rear_width > 0.0f && b.canopy == 0 && len > 1e-3f && pos[2] > 0.0f) {
 +                    // Rear hemisphere: d = degrees off dead-behind, warped d' = 90 (d/90)^k.
 +                    const f32 hz = std::sqrt(pos[0] * pos[0] + pos[2] * pos[2]);
 +                    if (hz > 1e-4f) {
@@ -1441,11 +1443,11 @@ index 0000000..19e1a85
 +                } else {
 +                    pos = {0.0f, 0.0f, -object_distance};
 +                }
-+                pending.push_back(Pending{b.key, pos, b.volume, b.priority,
-+                                          {b.samples.begin(), b.samples.begin() + frames},
-+                                          spread,
-+                                          b.canopy == 0 && (b.diffuse || wide_stereo || spread > 0.3f),
-+                                          b.multipoint, b.shape, b.canopy, b.stereo_role});
++                pending.push_back(Pending{
++                    b.key, pos, b.volume, b.priority,
++                    {b.samples.begin(), b.samples.begin() + frames}, spread,
++                    b.canopy == 2 || (b.canopy == 0 && (b.diffuse || wide_stereo || spread > 0.3f)),
++                    b.multipoint, b.shape, b.canopy, b.stereo_role});
 +            });
 +        }
 +
@@ -1520,7 +1522,7 @@ index 0000000..19e1a85
 +                    }
 +                    dit->second.Process(out, frames);
 +                }
-+                if (rear_eq_db > 0.0f) {
++                if (rear_eq_db > 0.0f && p.canopy == 0) {
 +                    // Positions are listener-relative with -z forward: behind means z > 0.
 +                    const f32 len = std::sqrt(p.position[0] * p.position[0] +
 +                                              p.position[1] * p.position[1] +
@@ -2606,10 +2608,10 @@ index 0000000..951a123
 +} // namespace AudioCore::Spatial
 diff --git a/src/audio_core/spatial/object_bus.h b/src/audio_core/spatial/object_bus.h
 new file mode 100644
-index 0000000..df974f8
+index 0000000..b10f96d
 --- /dev/null
 +++ b/src/audio_core/spatial/object_bus.h
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,185 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -2650,7 +2652,10 @@ index 0000000..df974f8
 +    /// When the secondary channel uses Mid/Side (-g) matrixing, ObjectBus decodes L/R in EndFrame.
 +    u8 stereo_role{0};
 +    u32 stereo_partner{0};
-+    /// Overhead Atmos canopy mode (0 = normal 3D, 1 = Overhead, 2 = SkyWind, 3 = TreeCanopy, 4 = Enveloping).
++    /// Overhead Atmos dome mode:
++    ///   0 = normal 3D emitter
++    ///   1 = clean zero-delay dynamic Atmos dome object (thunder, music, teleports, Depths, wind)
++    ///   2 = clean zero-delay layered 7.1.4 static bed (broadband noise: rain, trees, blizzards)
 +    u8 canopy{0};
 +    /// Filled by the bus from the game's own 5.1 pan of this voice (see SetVanillaPan).
 +    f32 vanilla_spread{0.0f};
@@ -3007,10 +3012,10 @@ index c7141fd..9460d7e 100644
      std::array<uint64_t, 8> args;
 diff --git a/src/core/hle/kernel/svc/svc_totk_spatial.cpp b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
 new file mode 100644
-index 0000000..ddfdcbb
+index 0000000..a8c00ef
 --- /dev/null
 +++ b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
-@@ -0,0 +1,1632 @@
+@@ -0,0 +1,1649 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -3214,7 +3219,7 @@ index 0000000..ddfdcbb
 +}
 +
 +struct DomeSpec {
-+    u8 mode{0};   // 0 = none, 1 = clean zero-delay dynamic Atmos dome object(s)
++    u8 mode{0};   // 0 = none, 1 = dynamic Atmos dome object(s), 2 = zero-delay 7.1.4 static bed
 +    u8 max_ch{2}; // 2 for mono/stereo weather, 4 for quad cavern/dungeon beds
 +    std::array<AudioCore::Spatial::Position, 4> pos{};
 +};
@@ -3242,6 +3247,15 @@ index 0000000..ddfdcbb
 +    const auto mono_dome = [](f32 az_deg, f32 el_deg) {
 +        return DomeSpec{1, 2, {DomeDir(az_deg, el_deg), DomeDir(-az_deg, el_deg), {}, {}}};
 +    };
++    // Zero-delay 7.1.4 static bed dome for continuous broadband white/pink-noise canopies (rain,
++    // rustling tree leaves, blizzards): avoids steep dynamic-object headphone HRTF pinna notches
++    // while feeding both ear-level surrounds and the 4 Atmos overhead channels cleanly.
++    const auto stereo_bed_dome = [](f32 az_deg, f32 el_deg) {
++        return DomeSpec{2, 2, {DomeDir(-az_deg, el_deg), DomeDir(+az_deg, el_deg), {}, {}}};
++    };
++    const auto mono_bed_dome = [](f32 az_deg, f32 el_deg) {
++        return DomeSpec{2, 2, {DomeDir(az_deg, el_deg), DomeDir(-az_deg, el_deg), {}, {}}};
++    };
 +    const auto quad_dome = [](f32 el_deg) {
 +        return DomeSpec{1,
 +                        4,
@@ -3265,30 +3279,32 @@ index 0000000..ddfdcbb
 +    if (name == "Env_BaseNoise_Dungeon_Rear_R") {
 +        return mono_dome(+135.0f, 35.0f);
 +    }
-+    // 2) Rain: TotK plays Near (2ch) + Far (2ch) simultaneously -> 4 independent dynamic overhead
-+    //    objects forming a crisp, zero-delay 360-degree Atmos sky dome!
++    // 2) Rain: layered zero-delay 7.1.4 static bed.
++    //    Near (2ch) keeps crisp foreground raindrop clarity grounded (~75% ear / ~25% TFL+TFR);
++    //    Far (2ch) lifts the ambient sky wash into the overhead dome (~30% ear / ~70% TBL+TBR).
 +    if (name.starts_with("Env_Rain_Near")) {
-+        return stereo_dome(50.0f, 50.0f);
++        return stereo_bed_dome(50.0f, 10.0f);
 +    }
 +    if (name.starts_with("Env_Rain_Far")) {
-+        return stereo_dome(130.0f, 45.0f);
++        return stereo_bed_dome(125.0f, 19.0f);
 +    }
 +    if (!has_3d && name.starts_with("Env_Rain_")) {
-+        return stereo_dome(55.0f, 55.0f);
++        return stereo_bed_dome(55.0f, 16.0f);
 +    }
 +    // 3) Distant thunder, Ascend whoosh, non-3D Supercell storm & non-3D ThunderFall
 +    if (name.starts_with("Env_FarawayThunder") || name.starts_with("Env_BrownNoise_Ascending") ||
 +        (!has_3d && (name.starts_with("Supercell_") || name.starts_with("ThunderFall")))) {
 +        return stereo_dome(55.0f, 60.0f);
 +    }
-+    // 4) Forest tree canopies: Far (2ch) wide overhead sides + Near (1ch) directly overhead
++    // 4) Forest tree canopies: layered zero-delay 7.1.4 static bed (keeps broadband leaf rustle
++    //    crisp and uncompressed while still lifting the canopy above ear level).
 +    if (name.starts_with("Env_ForestShake_Far")) {
-+        return stereo_dome(75.0f, 42.0f);
++        return stereo_bed_dome(75.0f, 12.0f);
 +    }
 +    if (name.starts_with("Env_ForestShake_Near") || name.starts_with("Env_ForestShake")) {
-+        return mono_dome(0.0f, 55.0f);
++        return mono_bed_dome(0.0f, 17.0f);
 +    }
-+    // 5) Skydiving, tower launch, blizzards & sky winds (clean dynamic overhead objects)
++    // 5) Skydiving, tower launch, blizzards & sky winds
 +    if (name == "Wind_Glide_Base_01") {
 +        return mono_dome(-65.0f, 42.0f);
 +    }
@@ -3298,7 +3314,10 @@ index 0000000..ddfdcbb
 +    if (name.starts_with("Wind_Glide_")) {
 +        return stereo_dome(50.0f, 55.0f);
 +    }
-+    if (name.starts_with("Env_SuperHeavySnow") || name.starts_with("Env_Wind_Global")) {
++    if (name.starts_with("Env_SuperHeavySnow")) {
++        return stereo_bed_dome(65.0f, 17.0f);
++    }
++    if (name.starts_with("Env_Wind_Global")) {
 +        return stereo_dome(65.0f, 45.0f);
 +    }
 +    if (name.starts_with("Env_FieldWind_Strong") || name.starts_with("wind_high_") ||
@@ -4315,10 +4334,10 @@ index 0000000..ddfdcbb
 +            ++g_stats.stereo_kept;
 +        }
 +        if (is_dome) {
-+            // Name-classified overhead Atmos dome sound (rain, distant thunder, sky wind, tree
-+            // canopy, 4ch Depths cavern): rendered as clean zero-delay dynamic Atmos objects
-+            // (exact same crisp spherical HRTF as overhead world emitters, zero boxiness).
-+            placement.canopy = 1;
++            // Name-classified overhead Atmos dome sound:
++            //   mode 1 = clean zero-delay dynamic Atmos object(s) (thunder, music, teleports, wind)
++            //   mode 2 = clean zero-delay layered 7.1.4 static bed (broadband rain, trees, snow)
++            placement.canopy = dome.mode;
 +            placement.wide = false;
 +            placement.position = dome.pos[0];
 +            placement.priority = 0.5f;
@@ -4359,7 +4378,10 @@ index 0000000..ddfdcbb
 +    // Partition the full occupied angular arc into up to 4 lobes so all modes hear the whole river.
 +    const bool is_dome_active = placement.canopy != 0 && !hand_back;
 +    if (is_dome_active) {
-+        record_asset_diag(channels == 4 ? "dome-4ch" : channels == 2 ? "dome-st" : "dome-1ch");
++        record_asset_diag(placement.canopy == 2 ? "dome-bed"
++                          : channels == 4       ? "dome-4ch"
++                          : channels == 2       ? "dome-st"
++                                                : "dome-1ch");
 +    } else if (hand_back) {
 +        record_asset_diag(asset.ground_foliage ? "bed-foliage"
 +                          : channels > 2       ? "bed-mch"
