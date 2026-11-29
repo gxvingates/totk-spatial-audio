@@ -38,6 +38,8 @@ struct Placement {
     /// When the secondary channel uses Mid/Side (-g) matrixing, ObjectBus decodes L/R in EndFrame.
     u8 stereo_role{0};
     u32 stereo_partner{0};
+    /// Overhead Atmos canopy mode (0 = normal 3D, 1 = Overhead, 2 = SkyWind, 3 = TreeCanopy, 4 = Enveloping).
+    u8 canopy{0};
     /// Filled by the bus from the game's own 5.1 pan of this voice (see SetVanillaPan).
     f32 vanilla_spread{0.0f};
     /// 0..1: how much the game re-picks this sound's emitter points every update (set by the

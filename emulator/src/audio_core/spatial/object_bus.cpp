@@ -504,15 +504,17 @@ void ObjectBus::Render(u32 frames, u32 /*sample_rate*/,
     }
 
     for (const auto& [key, placement] : scratch_placement) {
-        if (placement.count <= 1) {
+        if (placement.canopy != 0 || placement.count <= 1) {
             emit(ObjectBlock{
                 .key = key,
                 .position = placement.position,
                 .volume = placement.volume,
                 .priority = placement.priority,
                 .samples = scratch[key],
-                .diffuse = placement.wide || placement.object_share < 0.99f,
+                .diffuse = placement.canopy != 0 || placement.wide || placement.object_share < 0.99f,
                 .stereo = placement.stereo_role != 0,
+                .stereo_role = placement.stereo_role,
+                .canopy = placement.canopy,
                 .spread = placement.vanilla_spread,
                 .shape = placement.vanilla_shape,
                 .repicked = placement.repicked,

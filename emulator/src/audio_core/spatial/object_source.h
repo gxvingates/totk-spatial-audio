@@ -34,6 +34,13 @@ struct ObjectBlock {
     bool multipoint{false};
     /// One half (L or R) of a decoded 3D stereo pair (naturally decorrelated, no all-pass).
     bool stereo{false};
+    /// Stereo channel role: 0 = mono, 1 = primary/L, 2 = secondary/R.
+    u8 stereo_role{0};
+    /// Non-zero for name-classified overhead Atmos canopy sounds (rain, thunder, sky wind,
+    /// tree canopy, enveloping biome ambience): rendered across the 7.1.4 ceiling + surround bed
+    /// with flat prime-delay decorrelation instead of collapsing to a single 3D point.
+    /// 1 = Overhead (70% top), 2 = SkyWind (55% top), 3 = TreeCanopy (65% top), 4 = Enveloping (35% top).
+    u8 canopy{0};
     /// How spread out TotK's own panner plays this sound (0 = a point, 1 = all around), measured
     /// from the game's 5.1 mix volumes, and that 5.1 power shape (FL FR FC SL SR, sum 1).
     f32 spread{0.0f};

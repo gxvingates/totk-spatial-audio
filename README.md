@@ -51,6 +51,7 @@ A voice announces each toggle.
 | `EDEN_SPATIAL_HEIGHT_CROSSOVER` | `30` | Degrees above you at which a sound is fully overhead. Lower = more height |
 | `EDEN_SPATIAL_SURROUND_BACK` | `0.30` | Power share of the 5.1 bed's ±110° surrounds placed onto 7.1 BackLeft/BackRight (0 = sides only) |
 | `EDEN_SPATIAL_REVERB_HEIGHT` | `0.45` | Wet gain of TotK's reverb return bus fed into the 4 Atmos overhead channels (0 = ear-level only) |
+| `EDEN_SPATIAL_CANOPY` | `1` | Routes sky rain, distant thunder, blizzards, sky wind, and tree canopies into a 7.1.4 overhead canopy (0 = off) |
 | `EDEN_SPATIAL_REAR_WIDTH` | `0.25` | Widens rear directions slightly on headphones (use 0 on real speakers) |
 | `EDEN_SPATIAL_OBJECT_DB` | `0` | Volume trim for positioned sounds, in dB |
 | `EDEN_SPATIAL_REAR_EQ` | `3` | Gentle brightness lift for sounds behind you on headphones (use 0 on speakers) |
@@ -87,6 +88,7 @@ More detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - [x] 32-bin terrain/foliage field ambience (grass, leaves, wind) kept grounded and steady in the 5.1 bed
 - [x] Constant-power 5.1 → 7.1 geometric surround mapping so bed reverb and ambience engage BackLeft/BackRight
 - [x] 3D overhead Atmos reverb tapped from TotK's wet reverb return bus into TFL/TFR/TBL/TBR
+- [x] Name-aware overhead Atmos canopy routing (rain, distant thunder, blizzards, sky wind, tree canopies, Ascend)
 - [x] Tuning settings in the launcher
 
 ### Next

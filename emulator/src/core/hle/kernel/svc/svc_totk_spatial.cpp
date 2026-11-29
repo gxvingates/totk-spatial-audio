@@ -25,6 +25,7 @@
 #include <mutex>
 #include <algorithm>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -184,11 +185,106 @@ std::unordered_map<u32, u64> g_owner;    // node id -> sound object last seen on
 struct Stats {
     u64 points{}, listener2{}, fallback{}, followed{}, follow_far{}, follow_seen{}, misses{}, sounds{},
         multipoint{}, wide{}, b32_single{}, b32_field{}, b64_multi{}, stereo_kept{}, wide_ground{},
-        with_3d{}, with_entries{}, with_point{}, with_voice{}, voices{};
+        canopy{}, with_3d{}, with_entries{}, with_point{}, with_voice{}, voices{};
     f64 follow_dist_sum{};
     u64 sound_types[4]{};
     Clock::time_point last{};
 } g_stats;
+
+struct CachedAsset {
+    std::string name;
+    u8 canopy_with_3d{0};
+    u8 canopy_no_3d{0};
+};
+std::unordered_map<u64, CachedAsset> g_asset_cache;
+std::unordered_map<std::string, u32> g_asset_diag;
+Clock::time_point g_asset_diag_logged{};
+
+u8 ClassifyCanopy(std::string_view name, bool has_3d) {
+    if (name.empty()) {
+        return 0;
+    }
+    // 1 = Overhead (70% top / 30% surround): sky rain, distant thunder, Ascend whoosh
+    if (name.starts_with("Env_Rain_Near") || name.starts_with("Env_Rain_Far") ||
+        name.starts_with("Env_FarawayThunder") || name.starts_with("Env_BrownNoise_Ascending")) {
+        return 1;
+    }
+    // Cave rain & Supercell: keep exact 3D direction if TotK gave them one, else overhead canopy.
+    if (!has_3d && (name.starts_with("Env_Rain_") || name.starts_with("Supercell_"))) {
+        return 1;
+    }
+    // 2 = SkyWind (55% top / 45% surround): blizzard, global/strong wind, skydiving glide wind
+    if (name.starts_with("Env_SuperHeavySnow") || name.starts_with("Env_Wind_Global") ||
+        name.starts_with("Env_FieldWind_Strong") || name.starts_with("Wind_Glide_") ||
+        name == "SkyObj_AncientMemoryIsland_FallWind") {
+        return 2;
+    }
+    // 3 = TreeCanopy (65% top / 35% surround): rustling treetops overhead without swirling
+    if (name.starts_with("Env_ForestShake")) {
+        return 3;
+    }
+    // 4 = Enveloping (35% top / 65% surround): steady biome wind & Depths miasma wash
+    if (name.starts_with("Env_FieldWind_") || name.starts_with("Env_Miasma_OpeningField")) {
+        return 4;
+    }
+    return 0;
+}
+
+/// Reads Nintendo's AMTA v5 asset name from holder+0x30 (verified 100% across TotK .bars).
+/// Cached by AMTA address so steady-state cost is a single hash lookup.
+CachedAsset LookupAsset(Core::Memory::Memory& mem, u64 holder) {
+    if (holder == 0) {
+        return {};
+    }
+    const u64 amta = mem.Read64(holder + 0x30);
+    if (amta < 0x10000000ull) {
+        return {};
+    }
+    {
+        std::scoped_lock lk{g_points_mutex};
+        if (const auto it = g_asset_cache.find(amta); it != g_asset_cache.end()) {
+            return it->second;
+        }
+    }
+    CachedAsset res{};
+    if (mem.IsValidVirtualAddressRange(amta, 0x38) && mem.Read32(amta) == 0x41544d41u) { // "AMTA"
+        const u32 sz = mem.Read32(amta + 8);
+        const u32 rel = mem.Read32(amta + 0x24);
+        if (sz >= 0x38 && sz <= 0x4000 && 0x24u + rel < sz) {
+            const u64 pos = amta + 0x24ull + rel;
+            const u32 max_len = std::min<u32>(sz - (0x24u + rel), 96u);
+            if (mem.IsValidVirtualAddressRange(pos, max_len)) {
+                std::string name;
+                name.reserve(32);
+                bool ok = true;
+                for (u32 i = 0; i < max_len; ++i) {
+                    const u8 ch = mem.Read8(pos + i);
+                    if (ch == 0) {
+                        break;
+                    }
+                    if (ch < 32 || ch >= 127) {
+                        ok = false;
+                        break;
+                    }
+                    name.push_back(static_cast<char>(ch));
+                }
+                if (ok && name.size() >= 2) {
+                    res.canopy_with_3d = ClassifyCanopy(name, true);
+                    res.canopy_no_3d = ClassifyCanopy(name, false);
+                    res.name = std::move(name);
+                }
+            }
+        }
+    }
+    {
+        std::scoped_lock lk{g_points_mutex};
+        if (g_asset_cache.size() > 4096) {
+            g_asset_cache.clear();
+        }
+        g_asset_cache.emplace(amta, res);
+    }
+    return res;
+}
 
 struct JumpWatch {
     std::array<f32, 3> dir{};
@@ -221,13 +317,13 @@ void MaybeLogStats() {
         LOG_INFO(Kernel_SVC,
                  "TotK spatial 5s: point-hooks={} listener2-hooks={} fallback-positioned={} (via +0x168: {}, "
                  "too-far: {}, avg-dist {:.1f}m) multi-point={} wide={} b32-single={} b32-field={} b64-multi={} "
-                 "stereo-kept={} wide-ground={} sound-hooks={} 3d={} entries={} positioned={} voiced={} "
+                 "canopy={} stereo-kept={} sound-hooks={} 3d={} entries={} positioned={} voiced={} "
                  "voices-tagged={} tracked-entries={}",
                  g_stats.points, g_stats.listener2, g_stats.fallback, g_stats.followed,
                  g_stats.follow_far,
                  g_stats.follow_seen ? g_stats.follow_dist_sum / g_stats.follow_seen : 0.0,
                  g_stats.multipoint, g_stats.wide, g_stats.b32_single, g_stats.b32_field,
-                 g_stats.b64_multi, g_stats.stereo_kept, g_stats.wide_ground, g_stats.sounds,
+                 g_stats.b64_multi, g_stats.canopy, g_stats.stereo_kept, g_stats.sounds,
                  g_stats.with_3d, g_stats.with_entries, g_stats.with_point, g_stats.with_voice,
                  g_stats.voices, g_points.size());
     }
@@ -634,88 +730,135 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
         ++g_stats.sounds;
         MaybeLogStats();
     }
-    const u64 s3d = mem.Read64(sound + L.sound_3d);
-    if (s3d == 0) {
-        return; // not a 3D sound
-    }
-    {
+    // Resolve holder + AMTA asset name early so non-3D weather/sky sounds (rain, thunder, wind)
+    // can be promoted to 7.1.4 overhead Atmos canopy even when TotK plays them without 3D points.
+    const u64 holder_ref = mem.Read64(sound + L.sound_holder);
+    const u64 holder = holder_ref ? mem.Read64(holder_ref + 8) : 0;
+    const u64 svoice = holder ? mem.Read64(holder + L.holder_voice) : 0;
+    const CachedAsset asset = LookupAsset(mem, holder);
+    static const bool canopy_on = [] {
+        const char* v = std::getenv("EDEN_SPATIAL_CANOPY");
+        return !v || v[0] != '0';
+    }();
+    const auto record_asset_diag = [&](const char* route) {
+        if (asset.name.empty()) {
+            return;
+        }
+        const auto now = Clock::now();
         std::scoped_lock lk{g_points_mutex};
-        ++g_stats.with_3d;
-    }
-    const u64 list = mem.Read64(s3d + L.sound3d_entries);
-    u32 count = list ? mem.Read32(list) : 0;
-    const u64 entries = list ? mem.Read64(list + 8) : 0;
-    if (count > 16 || entries == 0) {
-        count = 0; // no usable contributor entries: rely on the fallback below
-    }
-    if (count != 0) {
-        std::scoped_lock lk{g_points_mutex};
-        ++g_stats.with_entries;
-    }
+        ++g_asset_diag[std::format("{} [{}]", asset.name, route)];
+        if (now - g_asset_diag_logged > std::chrono::seconds(10)) {
+            g_asset_diag_logged = now;
+            std::vector<std::pair<u32, std::string>> top;
+            top.reserve(g_asset_diag.size());
+            for (const auto& [k, n] : g_asset_diag) {
+                top.emplace_back(n, k);
+            }
+            std::sort(top.rbegin(), top.rend());
+            std::string summary;
+            for (std::size_t i = 0; i < top.size() && i < 14; ++i) {
+                if (i != 0) {
+                    summary += ", ";
+                }
+                summary += std::format("{}x{}", top[i].second, top[i].first);
+            }
+            if (!summary.empty()) {
+                LOG_INFO(Kernel_SVC, "TotK spatial assets 10s: {}", summary);
+            }
+            g_asset_diag.clear();
+        }
+    };
 
+    const u64 s3d = mem.Read64(sound + L.sound_3d);
+    u32 count = 0;
+    u64 entries = 0;
     Point best{};
     bool have = false;
     u64 best_entry = 0;
     Point diag_point{};
-    {
-        const auto now = Clock::now();
-        std::scoped_lock lk{g_points_mutex};
-        const bool fresh_cam = now - g_camera.time < std::chrono::milliseconds(250);
-        for (u32 i = 0; i < count; ++i) {
-            const u64 e = mem.Read64(entries + 8ull * i);
-            if (e == 0 || (mem.Read8(e) & 1) == 0) {
-                continue; // inactive contributor
-            }
-            const auto it = g_points.find(e);
-            if (it == g_points.end() || now - it->second.time > std::chrono::milliseconds(500)) {
-                continue;
-            }
-            Point ep = it->second;
-            // If HookPoint skipped a beat (e.g. occlusion/slow tick/hitch), re-project the cached
-            // world coordinates against the live camera so turning never lags or drops the sound.
-            if (fresh_cam && now - ep.time > std::chrono::milliseconds(35)) {
-                const auto reproject = [&](const std::array<f32, 3>& w, f32& dist_out) {
-                    const std::array<f32, 3> d{w[0] - g_camera.pos[0], w[1] - g_camera.pos[1],
-                                               w[2] - g_camera.pos[2]};
-                    dist_out = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-                    return ToListener(g_camera.m, d);
-                };
-                ep.local = reproject(ep.world_local, ep.distance);
-                for (u32 k = 0; k < ep.n; ++k) {
-                    ep.pts[k] = reproject(ep.world_pts[k], ep.pts_dist[k]);
+    if (s3d != 0) {
+        {
+            std::scoped_lock lk{g_points_mutex};
+            ++g_stats.with_3d;
+        }
+        const u64 list = mem.Read64(s3d + L.sound3d_entries);
+        count = list ? mem.Read32(list) : 0;
+        entries = list ? mem.Read64(list + 8) : 0;
+        if (count > 16 || entries == 0) {
+            count = 0; // no usable contributor entries: rely on the fallback below
+        }
+        if (count != 0) {
+            std::scoped_lock lk{g_points_mutex};
+            ++g_stats.with_entries;
+        }
+        {
+            const auto now = Clock::now();
+            std::scoped_lock lk{g_points_mutex};
+            const bool fresh_cam = now - g_camera.time < std::chrono::milliseconds(250);
+            for (u32 i = 0; i < count; ++i) {
+                const u64 e = mem.Read64(entries + 8ull * i);
+                if (e == 0 || (mem.Read8(e) & 1) == 0) {
+                    continue; // inactive contributor
                 }
-            }
-            if (!have || ep.distance < best.distance) {
-                const Point keep = best;
-                best = ep;
-                best_entry = e;
-                // carry over points already merged from other entries
-                for (u32 k = 0; have && k < keep.n; ++k) {
-                    AddPoint(best, keep.pts[k], keep.world_pts[k], keep.pts_dist[k]);
+                const auto it = g_points.find(e);
+                if (it == g_points.end() || now - it->second.time > std::chrono::milliseconds(500)) {
+                    continue;
                 }
-                have = true;
-            } else {
-                for (u32 k = 0; k < ep.n; ++k) {
-                    AddPoint(best, ep.pts[k], ep.world_pts[k], ep.pts_dist[k]);
+                Point ep = it->second;
+                // If HookPoint skipped a beat (e.g. occlusion/slow tick/hitch), re-project the cached
+                // world coordinates against the live camera so turning never lags or drops the sound.
+                if (fresh_cam && now - ep.time > std::chrono::milliseconds(35)) {
+                    const auto reproject = [&](const std::array<f32, 3>& w, f32& dist_out) {
+                        const std::array<f32, 3> d{w[0] - g_camera.pos[0], w[1] - g_camera.pos[1],
+                                                   w[2] - g_camera.pos[2]};
+                        dist_out = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                        return ToListener(g_camera.m, d);
+                    };
+                    ep.local = reproject(ep.world_local, ep.distance);
+                    for (u32 k = 0; k < ep.n; ++k) {
+                        ep.pts[k] = reproject(ep.world_pts[k], ep.pts_dist[k]);
+                    }
                 }
+                if (!have || ep.distance < best.distance) {
+                    const Point keep = best;
+                    best = ep;
+                    best_entry = e;
+                    // carry over points already merged from other entries
+                    for (u32 k = 0; have && k < keep.n; ++k) {
+                        AddPoint(best, keep.pts[k], keep.world_pts[k], keep.pts_dist[k]);
+                    }
+                    have = true;
+                } else {
+                    for (u32 k = 0; k < ep.n; ++k) {
+                        AddPoint(best, ep.pts[k], ep.world_pts[k], ep.pts_dist[k]);
+                    }
+                }
+                diag_point = ep;
             }
-            diag_point = ep;
         }
     }
     const bool via_fallback = !have;
-    if (!have) {
+    if (!have && s3d != 0) {
         std::scoped_lock lk{g_points_mutex};
-        if (!FallbackPosition(mem, sound, best)) {
+        if (FallbackPosition(mem, sound, best)) {
+            ++g_stats.fallback;
+            have = true;
+        }
+    }
+    const u8 canopy_mode =
+        canopy_on ? (have ? asset.canopy_with_3d : asset.canopy_no_3d) : u8{0};
+    if (!have && canopy_mode == 0) {
+        record_asset_diag(s3d != 0 ? "miss-3d" : "2d");
+        if (s3d != 0) {
+            std::scoped_lock lk{g_points_mutex};
             if (Clock::now() - g_camera.time < std::chrono::milliseconds(250) &&
                 (++g_stats.misses & 31) == 0 && g_miss_paths.size() < 4096) {
                 ProbeUnpositioned(mem, sound, entries, count);
             }
-            return;
         }
-        ++g_stats.fallback;
-        have = true;
+        return;
     }
-    {
+    if (have) {
         std::scoped_lock lk{g_points_mutex};
         ++g_stats.with_point;
         // Sample ~1 in 64 positioned sounds for the path search (it reads a lot of memory).
@@ -737,10 +880,6 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
         }
     }
 
-    // Voices of this sound: holder -> sound voice -> intrusive list of channel objects.
-    const u64 holder_ref = mem.Read64(sound + L.sound_holder);
-    const u64 holder = holder_ref ? mem.Read64(holder_ref + 8) : 0;
-    const u64 svoice = holder ? mem.Read64(holder + L.holder_voice) : 0;
     if (svoice == 0) {
         return;
     }
@@ -967,7 +1106,16 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
             hand_back = true;
             ++g_stats.stereo_kept;
         }
-        if ((field_ambience_on && j.field_ambience) || (handback_on && j.vanilla)) {
+        if (canopy_mode != 0 && !hand_back) {
+            // Name-classified overhead Atmos canopy (rain, distant thunder, sky wind, tree canopy):
+            // stays in the spatial pipeline with its dedicated 7.1.4 overhead canopy layout instead
+            // of getting handed back to the ear-level 5.1 bed by b32-field.
+            placement.canopy = canopy_mode;
+            placement.wide = true;
+            placement.position = {0.0f, 1.0f, -1.0f};
+            placement.priority = 0.5f;
+            ++g_stats.canopy;
+        } else if ((field_ambience_on && j.field_ambience) || (handback_on && j.vanilla)) {
             hand_back = true;
             ++j.handed_back;
         }
@@ -1000,8 +1148,17 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
     // one direction and drop the rest of the river stretching past you. TotK's entry+0x28 mask
     // and per-bin attenuation gains (+0x30) + distances (+0x34) hold EVERY occupied direction.
     // Partition the full occupied angular arc into up to 4 lobes so all modes hear the whole river.
+    if (canopy_mode != 0 && !hand_back) {
+        static constexpr std::array<const char*, 5> cnames{"none", "canopy-top", "canopy-wind",
+                                                           "canopy-tree", "canopy-env"};
+        record_asset_diag(cnames[std::min<u8>(canopy_mode, 4)]);
+    } else if (hand_back) {
+        record_asset_diag(channels > 2 ? "bed-mch" : "bed-b32");
+    } else {
+        record_asset_diag(channels == 2 ? "3d-st" : "3d");
+    }
     bool built_arc = false;
-    if (!hand_back && best_entry != 0 && best_bins == 64 && best_mask != 0) {
+    if (!hand_back && canopy_mode == 0 && best_entry != 0 && best_bins == 64 && best_mask != 0) {
         const u32 occ = static_cast<u32>(std::popcount(best_mask));
         if (occ > best.n && occ >= 4) {
             struct BinInfo {
@@ -1128,7 +1285,7 @@ void HookSound(Core::System& system, const Layout& L, ThreadContext& ctx) {
             }
         }
     }
-    if (!built_arc && best.n > 1) {
+    if (canopy_mode == 0 && !built_arc && best.n > 1) {
         f32 norm{0.0f};
         for (u32 k = 0; k < best.n; ++k) {
             const f32 w = 1.0f / std::max(best.pts_dist[k], 1.0f);
