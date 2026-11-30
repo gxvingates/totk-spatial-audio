@@ -41,9 +41,26 @@ Windows Spatial Audio must be turned on **before** launching the game, or Eden's
 
 ---
 
-## Part 2: Install Build Tools (Building Patched Eden from Source)
+## Part 2: Get Patched Eden (Option A: Prebuilt Download — Recommended!)
 
-Because this mod requires a patched build of the **Eden** Switch emulator (which adds the Windows Spatial Audio backend and TotK 3D position hooks), you need to compile Eden once.
+### Option A: Download the Prebuilt Portable Zip (Easiest — 2 Minutes, No Compiling!)
+
+1. Go to **[GitHub Releases](https://github.com/gxvingates/totk-spatial-audio/releases/latest)** and download **`totk-spatial-audio-*-win64.zip`**.
+2. Extract the zip to a clean folder (for example `C:\TotK-Spatial\`).
+   - It already includes the patched **`eden.exe`**, **`totk-spatial-launcher.exe`**, **`setup.bat`**, the TotK **1.0.0 & 1.1.0** ExeFS patches, and a clean portable **`user\`** folder with Eden's Spatial audio pre-configured!
+   - Because `user\` sits right next to `eden.exe`, this install runs in **100% isolated Portable Mode** and will never touch saves, mods, or settings from any other emulator you already have.
+3. Make sure you have the latest **[Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)** installed (most Windows gaming PCs already have it; install it if Windows ever complains about a missing `MSVCP140` DLL).
+4. Copy your Switch **`prod.keys`** into **`user\keys\prod.keys`** (you'll see a `PLACE_PROD_KEYS_HERE.txt` note in that exact folder).
+5. **Skip straight to [Part 4, Step 3](#3-configure-eden-once--verify-your-totk-version)** to verify your TotK version (1.0.0 or 1.1.0) and configure your controller, then jump to **[Part 6](#part-6-pick-your-preset--launch-tears-of-the-kingdom)** to launch!
+   - *(Note: Because the binaries aren't signed with a paid certificate, Windows SmartScreen may show "Windows protected your PC" on first run — click **More info → Run anyway**.)*
+
+---
+
+### Option B: Building from Source
+
+*(Skip Option B if you used the prebuilt download above!)*
+
+Because this mod requires a patched build of the **Eden** Switch emulator (which adds the Windows Spatial Audio backend and TotK 3D position hooks), follow these steps if you prefer to compile everything yourself.
 
 Install these 5 free tools (defaults are fine unless noted):
 

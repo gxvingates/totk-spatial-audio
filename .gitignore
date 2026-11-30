@@ -14,9 +14,11 @@ romfs/
 *.lock
 *.lock~
 
-# Build output
+# Build & release output
 build/
 out/
+dist/
+*.zip
 launcher/target/
 *.nss
 *.elf

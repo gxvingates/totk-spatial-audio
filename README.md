@@ -22,33 +22,31 @@ Runs on Windows 10/11 via Windows Spatial Audio (`ISpatialAudioClient`) and a pa
 
 ## Requirements
 
-- **Windows 10 or 11**
+- **Windows 10 or 11** (64-bit) + latest [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)
 - **Windows Spatial Sound enabled** on your output device:
   - **Headphones:** Dolby Atmos for Headphones (Dolby Access), DTS Headphone:X, or Windows Sonic
   - **Home Theater:** Dolby Atmos for Home Theater (free in Dolby Access over HDMI) or DTS:X for Home Theater
-- Your own legally dumped copy of **Tears of the Kingdom v1.0.0 or v1.1.0** + keys
-- **Patched Eden binary** (see [Building from Source](#building-from-source) below)
+- Your own legally dumped copy of **Tears of the Kingdom v1.0.0 or v1.1.0** + `prod.keys`
 
 ---
 
-## Quick Start
+## Quick Start (Prebuilt Download — No Compiling!)
 
-> **New here?** Follow the **[Complete Start-to-Finish Setup Guide](docs/SETUP.md)** — it walks you through every single click and command from a fresh Windows PC (enabling Dolby Atmos, installing build tools, compiling patched Eden, setting up keys/portable mode, running `setup.bat`, and verifying Atmos in-game).
+> Want every single click explained? See the **[Complete Start-to-Finish Setup Guide](docs/SETUP.md)**.
 
-### Overview (4 Steps)
-
-1. **Enable Spatial Sound in Windows**
-   - **Headphones:** Turn on *Dolby Atmos for Headphones*, *DTS Headphone:X*, or *Windows Sonic* in Windows Sound Settings.
+1. **Download the latest portable Windows release** from **[GitHub Releases](https://github.com/gxvingates/totk-spatial-audio/releases/latest)** (`totk-spatial-audio-*-win64.zip`) and extract it to a folder of your choice.
+   - *Everything is pre-configured in isolated Portable Mode (`user/` folder included), so it won't touch any other Switch emulator you already have.*
+2. **Add your keys:** Copy your `prod.keys` into `user\keys\prod.keys`.
+3. **Turn on Spatial Sound in Windows:**
+   - **Headphones:** Enable *Dolby Atmos for Headphones*, *DTS Headphone:X*, or *Windows Sonic* in Windows Sound Settings.
    - **Home Theater (HDMI AVR):** Install **Dolby Access** (free for Home Theater), run Home Theater setup inside Dolby Access, and set your AVR as Windows' default output.
-2. **Build Patched Eden** *(one-time step — full copy-paste walkthrough in [docs/SETUP.md](docs/SETUP.md))*
-   - Clone Eden at commit `1cd2ecd562c5679c3220129259b64d3f38b862cf`, apply `emulator/patches/0001-spatial-audio-wiring.patch`, and build `eden.exe`.
-   - Create an empty `user/` folder next to `eden.exe` for portable mode, add your `prod.keys`, and confirm your TotK dump is **1.0.0** or **1.1.0**.
-3. **Run One-Click Setup (`setup.bat`)**
-   - Double-click **`setup.bat`** in this repo (with Eden closed).
-   - It installs the TotK `SpatialAudio` ExeFS mod (`1.0.0` & `1.1.0`), backs up `qt-config.ini`, sets Eden's audio to **Spatial / Auto**, builds **`totk-spatial-launcher.exe`** next to `eden.exe`, and opens it.
-4. **Pick Your Preset & Play**
-   - In **`totk-spatial-launcher.exe`**, click **Headphones** or **Home Theater / Speakers**, browse to your TotK `.xci`/`.nsp`, and click **Launch Tears of the Kingdom**!
+4. **Launch & Play:**
+   - Double-click **`totk-spatial-launcher.exe`** *(if Windows SmartScreen prompts on first run, click **More info → Run anyway**)*.
+   - Pick **Headphones** or **Home Theater / Speakers**, click **Browse...** to select your TotK `.xci`/`.nsp` (1.0.0 or 1.1.0), and click **Launch Tears of the Kingdom**!
+   - *(On first boot, configure your controller inside Eden under **Emulation → Configure → Controls**.)*
    - In game, press **F3** anytime to A/B compare **Spatial ↔ Vanilla**, and **F7** to solo the Atmos layer.
+
+*(Prefer to compile everything yourself? Full step-by-step build instructions are in [docs/SETUP.md](docs/SETUP.md#option-b-building-from-source).)*
 
 ---
 
@@ -125,10 +123,10 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/SOUND_CATALOG.md](doc
 - [x] Native 3D distance-falloff range stretching (`EDEN_SPATIAL_FALLOFF_RANGE`)
 - [x] Verified on real Dolby Atmos Home Theater speaker systems & Dolby Atmos for Headphones
 - [x] Native Rust configurator & launcher app with Simple/Advanced modes, Headphones/Speakers presets, persistent JSON config, and one-click setup (`setup.bat`)
+- [x] Prebuilt portable Windows release package (`eden.exe` + `totk-spatial-launcher.exe`)
 
 ### Next
 - [ ] Test DTS:X over HDMI AVR
-- [ ] Prebuilt GitHub Release packaging (`totk-spatial-launcher.exe` + release notes)
 
 ### Later Experiments
 - [ ] Steam Audio HRTF renderer for plain stereo headphones (no Dolby license needed)
