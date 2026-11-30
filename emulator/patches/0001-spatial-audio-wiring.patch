@@ -3012,10 +3012,10 @@ index c7141fd..9460d7e 100644
      std::array<uint64_t, 8> args;
 diff --git a/src/core/hle/kernel/svc/svc_totk_spatial.cpp b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
 new file mode 100644
-index 0000000..a8c00ef
+index 0000000..516b5e2
 --- /dev/null
 +++ b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
-@@ -0,0 +1,1649 @@
+@@ -0,0 +1,1669 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -3617,6 +3617,26 @@ index 0000000..a8c00ef
 +    const f32 dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
 +    if (!std::isfinite(dist) || dist > 5000.0f) {
 +        return;
++    }
++
++    // Native distance-falloff range stretch (EDEN_SPATIAL_FALLOFF_RANGE, 1.0 = vanilla, >1.0 =
++    // longer audible falloff distance with zero up-close volume boost). Scales only the local
++    // stack copy used for TotK's distance-attenuation sqrt; panning reloads the real emitter
++    // matrix right after. Inactive in Vanilla (F3) so A/B comparison stays pure vanilla.
++    static const f32 falloff_range = [] {
++        const char* v = std::getenv("EDEN_SPATIAL_FALLOFF_RANGE");
++        return v ? std::clamp(static_cast<f32>(std::atof(v)), 0.5f, 4.0f) : 1.0f;
++    }();
++    if (falloff_range != 1.0f && AudioCore::Spatial::ObjectBus::Get().IsEnabled()) {
++        const f32 inv = 1.0f / falloff_range;
++        const u32 bx = std::bit_cast<u32>(l[0] + d[0] * inv);
++        const u32 by = std::bit_cast<u32>(l[1] + d[1] * inv);
++        const u32 bz = std::bit_cast<u32>(l[2] + d[2] * inv);
++        ctx.v[0] = {bx, 0};
++        ctx.v[1] = {by, 0};
++        mem.Write32(fp + L.emitter_fp_offset, bx);
++        mem.Write32(fp + L.emitter_fp_offset + 4, by);
++        mem.Write32(fp + L.emitter_fp_offset + 8, bz);
 +    }
 +
 +    const auto now = Clock::now();

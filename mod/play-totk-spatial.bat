@@ -13,8 +13,9 @@ rem   EDEN_SPATIAL_HEIGHT_CROSSOVER   elevation (deg) at which a sound is fully 
 rem                                   speakers: 45 = standard, lower = more height content
 rem   EDEN_SPATIAL_DECORRELATION      0-0.7 spaciousness of big multi-point sounds
 rem                                   (waterfalls, rivers); 0 = off, 0.45 = old default
-rem   EDEN_SPATIAL_REAR_WIDTH         0-1, keeps sounds behind you apart by pushing them out
-rem                                   toward the rear speakers; 0 = exact directions
+rem   EDEN_SPATIAL_REAR_WIDTH         0-1, optional headphone rear widening (0 = exact angles)
+rem   EDEN_SPATIAL_FALLOFF_RANGE      0.5-4.0, stretches TotK's 3D sound falloff distance
+rem                                   (1.0 = vanilla, 1.75 = 75%% longer hearing falloff range)
 rem   EDEN_SPATIAL_VANILLA_SPREAD     0-1, how much of TotK's own spread multi-emitter ambience
 rem                                   (grass, leaves) keeps; single sounds are always exact
 rem   EDEN_SPATIAL_NEAR               meters; sounds closer than this surround you instead
@@ -39,7 +40,8 @@ set EDEN_SPATIAL_RENDER=hybrid
 set EDEN_SPATIAL_OBJECT_DB=0
 set EDEN_SPATIAL_HEIGHT_CROSSOVER=30
 set EDEN_SPATIAL_DECORRELATION=0.55
-set EDEN_SPATIAL_REAR_WIDTH=0.25
+set EDEN_SPATIAL_REAR_WIDTH=0
+set EDEN_SPATIAL_FALLOFF_RANGE=1.75
 set EDEN_SPATIAL_VANILLA_SPREAD=1
 set EDEN_SPATIAL_NEAR=0.75
 set EDEN_SPATIAL_HANDBACK=0
