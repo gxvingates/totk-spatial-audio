@@ -31,26 +31,24 @@ Runs on Windows 10/11 via Windows Spatial Audio (`ISpatialAudioClient`) and a pa
 
 ---
 
-## Quick Start (3 Steps)
+## Quick Start
 
-### 1. Run One-Click Setup
-Double-click **`setup.bat`** (or open **`totk-spatial-launcher.exe`** and go to the **Setup** tab).
+> **New here?** Follow the **[Complete Start-to-Finish Setup Guide](docs/SETUP.md)** — it walks you through every single click and command from a fresh Windows PC (enabling Dolby Atmos, installing build tools, compiling patched Eden, setting up keys/portable mode, running `setup.bat`, and verifying Atmos in-game).
 
-Setup automatically:
-- Installs the TotK `SpatialAudio` ExeFS mod (`1.0.0` & `1.1.0`) into Eden's TotK mod folder (`0100F2C0115B6000`).
-- Backs up your `qt-config.ini` (to `qt-config.ini.bak`) and configures Eden's Audio Output Engine to **Spatial** and Output Device to **Auto** (follows your Windows default device).
-- Copies/builds **`totk-spatial-launcher.exe`** next to `eden.exe` and opens it.
+### Overview (4 Steps)
 
-### 2. Enable Spatial Sound in Windows
-In **Windows Sound Settings**, select your headphones or HDMI AV Receiver and turn on **Dolby Atmos** (or **DTS:X** / **Windows Sonic**).
-
-### 3. Pick Your Preset & Play
-In **`totk-spatial-launcher.exe`**:
-1. Click **Headphones** or **Home Theater / Speakers**.
-2. Browse to your TotK `.xci` / `.nsp` file (saved automatically for next time).
-3. Click **Launch Tears of the Kingdom**!
-
-In game, press **F3** anytime to A/B compare **Spatial ↔ Vanilla**, and **F7** to solo the Atmos layer.
+1. **Enable Spatial Sound in Windows**
+   - **Headphones:** Turn on *Dolby Atmos for Headphones*, *DTS Headphone:X*, or *Windows Sonic* in Windows Sound Settings.
+   - **Home Theater (HDMI AVR):** Install **Dolby Access** (free for Home Theater), run Home Theater setup inside Dolby Access, and set your AVR as Windows' default output.
+2. **Build Patched Eden** *(one-time step — full copy-paste walkthrough in [docs/SETUP.md](docs/SETUP.md))*
+   - Clone Eden at commit `1cd2ecd562c5679c3220129259b64d3f38b862cf`, apply `emulator/patches/0001-spatial-audio-wiring.patch`, and build `eden.exe`.
+   - Create an empty `user/` folder next to `eden.exe` for portable mode, add your `prod.keys`, and confirm your TotK dump is **1.0.0** or **1.1.0**.
+3. **Run One-Click Setup (`setup.bat`)**
+   - Double-click **`setup.bat`** in this repo (with Eden closed).
+   - It installs the TotK `SpatialAudio` ExeFS mod (`1.0.0` & `1.1.0`), backs up `qt-config.ini`, sets Eden's audio to **Spatial / Auto**, builds **`totk-spatial-launcher.exe`** next to `eden.exe`, and opens it.
+4. **Pick Your Preset & Play**
+   - In **`totk-spatial-launcher.exe`**, click **Headphones** or **Home Theater / Speakers**, browse to your TotK `.xci`/`.nsp`, and click **Launch Tears of the Kingdom**!
+   - In game, press **F3** anytime to A/B compare **Spatial ↔ Vanilla**, and **F7** to solo the Atmos layer.
 
 ---
 
