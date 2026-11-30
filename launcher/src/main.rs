@@ -94,39 +94,42 @@ impl SpatialApp {
     }
 }
 
-const BG_CANVAS: Color32 = Color32::from_rgb(18, 21, 28);
-const BG_CARD: Color32 = Color32::from_rgb(26, 31, 43);
-const BG_CARD_ALT: Color32 = Color32::from_rgb(32, 39, 54);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(46, 56, 76);
-const ACCENT_TEAL: Color32 = Color32::from_rgb(56, 201, 168);
-const ACCENT_GOLD: Color32 = Color32::from_rgb(226, 185, 82);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 241, 248);
-const TEXT_MUTED: Color32 = Color32::from_rgb(148, 160, 182);
-const STATUS_OK: Color32 = Color32::from_rgb(66, 204, 132);
-const STATUS_WARN: Color32 = Color32::from_rgb(235, 179, 64);
-const STATUS_ERR: Color32 = Color32::from_rgb(235, 92, 92);
+const BG_CANVAS: Color32 = Color32::from_rgb(24, 24, 27);
+const BG_HEADER: Color32 = Color32::from_rgb(30, 30, 34);
+const BG_CARD: Color32 = Color32::from_rgb(34, 35, 40);
+const BG_CARD_ALT: Color32 = Color32::from_rgb(46, 48, 56);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(63, 66, 76);
+const ACCENT_BLUE: Color32 = Color32::from_rgb(37, 99, 235);
+const ACCENT_BLUE_BRIGHT: Color32 = Color32::from_rgb(96, 165, 250);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 244, 246);
+const TEXT_MUTED: Color32 = Color32::from_rgb(172, 177, 188);
+const STATUS_OK: Color32 = Color32::from_rgb(74, 222, 128);
+const STATUS_WARN: Color32 = Color32::from_rgb(250, 204, 21);
+const STATUS_ERR: Color32 = Color32::from_rgb(248, 113, 113);
 
 fn apply_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG_CANVAS;
     visuals.window_fill = BG_CANVAS;
     visuals.faint_bg_color = BG_CARD;
-    visuals.extreme_bg_color = Color32::from_rgb(13, 16, 22);
+    visuals.extreme_bg_color = Color32::from_rgb(20, 21, 24);
+    visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
     visuals.widgets.inactive.bg_fill = BG_CARD_ALT;
     visuals.widgets.inactive.weak_bg_fill = BG_CARD_ALT;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(7);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 51, 70);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(42, 51, 70);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(60, 63, 74);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(60, 63, 74);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(7);
-    visuals.widgets.active.bg_fill = ACCENT_TEAL;
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::from_rgb(12, 18, 22));
-    visuals.widgets.active.corner_radius = CornerRadius::same(7);
-    visuals.selection.bg_fill = ACCENT_TEAL.linear_multiply(0.32);
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT_TEAL);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    // Keep active fg_stroke bright white because egui uses it for RichText::strong()!
+    visuals.widgets.active.bg_fill = ACCENT_BLUE;
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.selection.bg_fill = ACCENT_BLUE;
+    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
@@ -150,7 +153,7 @@ impl eframe::App for SpatialApp {
         egui::TopBottomPanel::top("header")
             .frame(
                 Frame::NONE
-                    .fill(Color32::from_rgb(14, 17, 24))
+                    .fill(BG_HEADER)
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                     .inner_margin(Margin::symmetric(18, 12)),
             )
@@ -161,7 +164,7 @@ impl eframe::App for SpatialApp {
                             RichText::new("TotK Spatial Audio")
                                 .size(20.0)
                                 .strong()
-                                .color(ACCENT_GOLD),
+                                .color(Color32::WHITE),
                         );
                         ui.label(
                             RichText::new("Genuine 3D Dolby Atmos & DTS:X for Tears of the Kingdom")
@@ -172,9 +175,9 @@ impl eframe::App for SpatialApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let setup_badge = if self.setup_status.ready_to_play() {
-                            "Setup ✓"
+                            "Setup"
                         } else {
-                            "Setup !"
+                            "Setup (!)"
                         };
                         self.tab_button(ui, Tab::Setup, setup_badge);
                         self.tab_button(ui, Tab::Advanced, "Advanced");
@@ -187,7 +190,7 @@ impl eframe::App for SpatialApp {
         egui::TopBottomPanel::bottom("footer")
             .frame(
                 Frame::NONE
-                    .fill(Color32::from_rgb(14, 17, 24))
+                    .fill(BG_HEADER)
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                     .inner_margin(Margin::symmetric(18, 12)),
             )
@@ -212,10 +215,10 @@ impl eframe::App for SpatialApp {
                             RichText::new("  Launch Tears of the Kingdom  ")
                                 .size(14.5)
                                 .strong()
-                                .color(Color32::from_rgb(12, 18, 22)),
+                                .color(Color32::WHITE),
                         )
-                        .fill(ACCENT_TEAL)
-                        .corner_radius(CornerRadius::same(8))
+                        .fill(ACCENT_BLUE)
+                        .corner_radius(CornerRadius::same(7))
                         .min_size(Vec2::new(220.0, 38.0));
 
                         if ui.add(launch_btn).clicked() {
@@ -289,14 +292,10 @@ impl SpatialApp {
             RichText::new(label)
                 .size(13.0)
                 .strong()
-                .color(if selected {
-                    Color32::from_rgb(12, 18, 22)
-                } else {
-                    TEXT_PRIMARY
-                }),
+                .color(if selected { Color32::WHITE } else { TEXT_PRIMARY }),
         )
-        .fill(if selected { ACCENT_GOLD } else { BG_CARD_ALT })
-        .corner_radius(CornerRadius::same(7))
+        .fill(if selected { ACCENT_BLUE } else { BG_CARD_ALT })
+        .corner_radius(CornerRadius::same(6))
         .min_size(Vec2::new(82.0, 30.0));
         if ui.add(btn).clicked() {
             self.tab = tab;
@@ -341,19 +340,19 @@ impl SpatialApp {
     ) {
         let active = self.cfg.preset == preset;
         let stroke = if active {
-            Stroke::new(2.0, ACCENT_TEAL)
+            Stroke::new(2.0, ACCENT_BLUE_BRIGHT)
         } else {
             Stroke::new(1.0, BORDER_SUBTLE)
         };
         let fill = if active {
-            Color32::from_rgb(24, 42, 46)
+            Color32::from_rgb(30, 44, 68)
         } else {
             BG_CARD
         };
         let resp = Frame::NONE
             .fill(fill)
             .stroke(stroke)
-            .corner_radius(CornerRadius::same(10))
+            .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -362,7 +361,7 @@ impl SpatialApp {
                         RichText::new(title)
                             .size(15.0)
                             .strong()
-                            .color(if active { ACCENT_TEAL } else { TEXT_PRIMARY }),
+                            .color(if active { Color32::WHITE } else { TEXT_PRIMARY }),
                     );
                     if active {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -370,12 +369,12 @@ impl SpatialApp {
                                 RichText::new("ACTIVE")
                                     .size(10.5)
                                     .strong()
-                                    .color(ACCENT_TEAL),
+                                    .color(ACCENT_BLUE_BRIGHT),
                             );
                         });
                     }
                 });
-                ui.label(RichText::new(subtitle).size(11.5).color(ACCENT_GOLD));
+                ui.label(RichText::new(subtitle).size(11.5).color(ACCENT_BLUE_BRIGHT));
                 ui.add_space(2.0);
                 ui.label(RichText::new(detail).size(11.5).color(TEXT_MUTED));
             })
@@ -552,7 +551,7 @@ impl SpatialApp {
                             self.tab = Tab::Setup;
                         }
                     } else {
-                        ui.label(RichText::new("Mod & Audio Ready ✓").size(11.5).color(STATUS_OK));
+                        ui.label(RichText::new("Mod & Audio Ready").size(11.5).strong().color(STATUS_OK));
                     }
                 });
             });
@@ -849,10 +848,10 @@ impl SpatialApp {
                     RichText::new("  Install Mod & Configure Eden  ")
                         .size(13.5)
                         .strong()
-                        .color(Color32::from_rgb(12, 18, 22)),
+                        .color(Color32::WHITE),
                 )
-                .fill(ACCENT_GOLD)
-                .corner_radius(CornerRadius::same(7))
+                .fill(ACCENT_BLUE)
+                .corner_radius(CornerRadius::same(6))
                 .min_size(Vec2::new(220.0, 34.0));
 
                 if ui.add(install_btn).clicked() {
@@ -892,7 +891,7 @@ impl SpatialApp {
                 RichText::new("Before You Install — Risks & Impact on Other Games")
                     .size(14.0)
                     .strong()
-                    .color(ACCENT_GOLD),
+                    .color(Color32::WHITE),
             );
             ui.add_space(4.0);
 
@@ -946,17 +945,17 @@ fn adv_slider(
 fn status_row(ui: &mut egui::Ui, ok: bool, ok_text: &str, missing_text: &str) {
     ui.horizontal(|ui| {
         if ok {
-            ui.label(RichText::new("●").color(STATUS_OK).strong());
+            ui.label(RichText::new("[OK]").color(STATUS_OK).strong());
             ui.label(RichText::new(ok_text).color(TEXT_PRIMARY));
         } else {
-            ui.label(RichText::new("●").color(STATUS_WARN).strong());
+            ui.label(RichText::new("[!]").color(STATUS_WARN).strong());
             ui.label(RichText::new(missing_text).color(STATUS_WARN));
         }
     });
 }
 
 fn bullet(ui: &mut egui::Ui, title: &str, body: &str) {
-    ui.label(RichText::new(format!("• {title}")).strong().size(12.5).color(TEXT_PRIMARY));
+    ui.label(RichText::new(format!("- {title}")).strong().size(12.5).color(TEXT_PRIMARY));
     ui.label(RichText::new(body).size(12.0).color(TEXT_MUTED));
     ui.add_space(4.0);
 }
