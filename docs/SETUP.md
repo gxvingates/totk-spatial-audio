@@ -19,7 +19,7 @@ Make sure you have:
 
 ---
 
-## Part 1: Enable Spatial Sound in Windows
+## Part 1: Enable Spatial Sound in Windows - Ignore if you have Atmos/DTS:X already set up.
 
 Windows Spatial Audio must be turned on **before** launching the game, or Eden's Spatial audio engine will not activate.
 
