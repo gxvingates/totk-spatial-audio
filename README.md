@@ -1,6 +1,6 @@
 # TotK Spatial Audio
 
-Genuine 3D **Dolby Atmos & DTS:X** spatial audio for *The Legend of Zelda: Tears of the Kingdom* on PC — tested on both **Dolby Atmos for Headphones** and real **Dolby Atmos Home Theater** speaker systems.
+Genuine 3D **Dolby Atmos & DTS:X** spatial audio for *The Legend of Zelda: Tears of the Kingdom* on PC — tested on **Dolby Atmos for Headphones**, **Dolby Atmos Home Theater**, and **DTS:X Home Theater** speaker systems.
 
 Every positional sound in the world (voices, footsteps, weapons, braziers, wildlife, waterfalls, rivers, lightning) is placed at its **true 3D position and elevation** directly from the game's own audio engine. Non-positional overhead elements — rain, distant thunder, tree canopies, skydiving wind, cave/shrine reverb, teleports, Skyview Tower launches, the Depths cavern, and multi-stem music — are routed natively into the 7.1.4 Atmos stage using Nintendo's exact in-memory asset names. No fake upmixing.
 
@@ -121,12 +121,13 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/SOUND_CATALOG.md](doc
 - [x] Name-aware overhead Atmos dome routing (rain, thunder, trees, blizzards, skydiving, 4ch Depths cavern, teleports, tower launches)
 - [x] Tiered Atmos music covering all 1,009 BGM tracks (with custom 3D multi-stem mixes)
 - [x] Native 3D distance-falloff range stretching (`EDEN_SPATIAL_FALLOFF_RANGE`)
-- [x] Verified on real Dolby Atmos Home Theater speaker systems & Dolby Atmos for Headphones
+- [x] Verified on real Dolby Atmos & DTS:X Home Theater speaker systems and Dolby Atmos for Headphones
 - [x] Native Rust configurator & launcher app with Simple/Advanced modes, Headphones/Speakers presets, persistent JSON config, and one-click setup (`setup.bat`)
 - [x] Prebuilt portable Windows release package (`eden.exe` + `totk-spatial-launcher.exe`)
 
 ### Next
-- [ ] Test DTS:X over HDMI AVR
+- [ ] Port game hooks to TotK **1.2.1** (and other popular versions)
+- [ ] Test DTS Headphone:X
 
 ### Later Experiments
 - [ ] Steam Audio HRTF renderer for plain stereo headphones (no Dolby license needed)
