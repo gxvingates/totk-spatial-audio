@@ -3012,10 +3012,10 @@ index c7141fd..9460d7e 100644
      std::array<uint64_t, 8> args;
 diff --git a/src/core/hle/kernel/svc/svc_totk_spatial.cpp b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
 new file mode 100644
-index 0000000..1f92744
+index 0000000..4c12df6
 --- /dev/null
 +++ b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
-@@ -0,0 +1,1693 @@
+@@ -0,0 +1,1694 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -3314,8 +3314,9 @@ index 0000000..1f92744
 +    if (!has_3d && name.starts_with("Env_Rain_")) {
 +        return profile == 2 ? DomeSpec{} : stereo_bed_dome(55.0f, profile == 1 ? 45.0f : 16.0f);
 +    }
-+    // 3) Distant thunder, Ascend whoosh, non-3D Supercell storm & non-3D ThunderFall
-+    if (name.starts_with("Env_FarawayThunder") || name.starts_with("Env_BrownNoise_Ascending") ||
++    // 3) Distant thunder, non-3D Supercell storm & non-3D ThunderFall
++    //    (Env_BrownNoise_Ascending is a 3D world updraft — never override its true 3D position!)
++    if (name.starts_with("Env_FarawayThunder") ||
 +        (!has_3d && (name.starts_with("Supercell_") || name.starts_with("ThunderFall")))) {
 +        return stereo_dome(55.0f, 60.0f);
 +    }
