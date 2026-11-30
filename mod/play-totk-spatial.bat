@@ -29,6 +29,8 @@ rem   EDEN_SPATIAL_REVERB_HEIGHT      0-1.5, wet gain of TotK's reverb bus fed t
 rem                                   overhead channels (TFL/TFR/TBL/TBR); 0 = ear-level only
 rem   EDEN_SPATIAL_CANOPY             1 = route sky rain, distant thunder, blizzards, sky wind,
 rem                                   and tree canopies overhead in 7.1.4; 0 = off
+rem   EDEN_SPATIAL_CANOPY_PROFILE     headphones = layered 7.1.4 rain/trees, speakers = full
+rem                                   ceiling speakers, ear = ear-level lossless rain/trees
 rem   EDEN_SPATIAL_MUSIC              0 = vanilla 5.1 bed music
 rem                                   1 = multi-stem scores & vertical highlights (skydive, sky
 rem                                       islands, tower launch, fanfares, dragons) in Atmos
@@ -49,6 +51,7 @@ set EDEN_SPATIAL_REAR_SPREAD=0
 set EDEN_SPATIAL_SURROUND_BACK=0.30
 set EDEN_SPATIAL_REVERB_HEIGHT=0.45
 set EDEN_SPATIAL_CANOPY=1
+set EDEN_SPATIAL_CANOPY_PROFILE=headphones
 set EDEN_SPATIAL_MUSIC=2
 set EDEN_SPATIAL_OBJECT_DISTANCE=1
 set EDEN_SPATIAL_REAR_EQ=0

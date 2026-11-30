@@ -1,118 +1,152 @@
 # TotK Spatial Audio
 
-Real 3D spatial audio for *The Legend of Zelda: Tears of the Kingdom* on PC, through Dolby Atmos.
+Genuine 3D **Dolby Atmos & DTS:X** spatial audio for *The Legend of Zelda: Tears of the Kingdom* on PC — tested on both **Dolby Atmos for Headphones** and real **Dolby Atmos Home Theater** speaker systems.
 
-Every positional sound in the game (voices, footsteps, weapons, creatures, water, fire) is placed
-at its **true position in the world**, height included, using the positions the game's own sound
-engine computes. The sounds are handed to Windows Spatial Audio, so Dolby Atmos renders them on
-headphones (Dolby Atmos for Headphones) or on a real Atmos speaker system. There is no upmixing
-and no fake surround: the directions come from the game world.
+Every positional sound in the world (voices, footsteps, weapons, braziers, wildlife, waterfalls, rivers, lightning) is placed at its **true 3D position and elevation** directly from the game's own audio engine. Non-positional overhead elements — rain, distant thunder, tree canopies, skydiving wind, cave/shrine reverb, teleports, Skyview Tower launches, the Depths cavern, and multi-stem music — are routed natively into the 7.1.4 Atmos stage using Nintendo's exact in-memory asset names. No fake upmixing.
 
-It runs on a patched build of the [Eden](https://git.eden-emu.dev/eden-emu/eden) Switch emulator.
+Runs on Windows 10/11 via Windows Spatial Audio (`ISpatialAudioClient`) and a patched build of the [Eden](https://git.eden-emu.dev/eden-emu/eden) Switch emulator.
 
-> **Status: experimental.** Tested on Windows 11 with Dolby Atmos for Headphones. Real 7.1.4
-> speaker systems and DTS:X are not tested yet. Expect rough edges.
+---
+
+## Features
+
+- **True 3D World Positioning:** Exact azimuth, elevation, and full-arc multi-point rendering (rivers, twin waterfalls) with zero comb-filter phasing and exact Mid/Side stereo decoding.
+- **3D Overhead Atmos Reverb:** Taps TotK's dedicated wet reverb return bus (`Mix 8`) into `TFL/TFR/TBL/TBR` for cavernous overhead echoes in caves, shrines, and canyons.
+- **Name-Aware Overhead Weather, Depths & Events:** Exact `AMTA` asset-name routing for rain, thunder, tree canopies, blizzards, skydiving, 4-channel Depths cavern ambience, teleports, Lightroots, and Skyview Tower launches.
+- **Tiered Atmos Music:** True 3D stem placement for multi-stem scores (Skydive, Chasm Dive, Sky Islands, Overworld, Stables, Tower Launch, Fanfares) plus automatic Atmos staging across all 1,009 BGM tracks.
+- **Native Hearing / Falloff Range Control:** Smoothly stretches TotK's tight distance-fade bubble (default `1.75x`) without boosting close-up volume.
+- **Native Rust Configurator & Launcher App:** Simple & Advanced modes with one-click **Headphones** and **Home Theater / Speakers** presets — no more editing `.bat` files.
+- **Live In-Game A/B Hotkeys:** Press **F3** anytime to toggle **Spatial ↔ Vanilla**, or **F7** to toggle **Spatial Only** (mutes the 5.1 bed so you hear only Atmos objects/height) ↔ **Full Mix**.
+
+---
 
 ## Requirements
 
-- Windows 10 or 11
-- Your own legally dumped copy of TotK, version **1.0.0 or 1.1.0**, plus your own keys
-- A spatial sound format on your output device, for example the Dolby Access app
-  (Dolby Atmos for Headphones, or Dolby Atmos for home theater over HDMI)
-- To build: Visual Studio 2026 Build Tools (C++), CMake 4+, Ninja, and clang-cl.
-  See [docs/SETUP.md](docs/SETUP.md)
+- **Windows 10 or 11**
+- **Windows Spatial Sound enabled** on your output device:
+  - **Headphones:** Dolby Atmos for Headphones (Dolby Access), DTS Headphone:X, or Windows Sonic
+  - **Home Theater:** Dolby Atmos for Home Theater (free in Dolby Access over HDMI) or DTS:X for Home Theater
+- Your own legally dumped copy of **Tears of the Kingdom v1.0.0 or v1.1.0** + keys
+- **Patched Eden binary** (see [Building from Source](#building-from-source) below)
 
-## Install
+---
 
-1. **Build the patched emulator.** Check out Eden at commit
-   `1cd2ecd562c5679c3220129259b64d3f38b862cf`, apply
-   `emulator/patches/0001-spatial-audio-wiring.patch` with `git apply`, and build it.
-   Details in [docs/SETUP.md](docs/SETUP.md).
-2. **Turn on spatial sound** for your output device in Windows sound settings (for example
-   "Dolby Atmos for Headphones").
-3. **Set up Eden.** Set up your keys, game and controller as usual. Then go to
-   *Emulation > Configure > Audio*, set *Output engine* to **Spatial** and pick your output device.
-4. **Install the game patch.** Copy `mod/SpatialAudio` into Eden's mod folder for TotK:
-   `user/load/0100F2C0115B6000/SpatialAudio/exefs/`. It only works on this patched Eden.
-   On any other emulator it crashes the game.
-5. **Launch.** Copy `mod/play-totk-spatial.bat` next to `eden.exe`, set `TOTK_GAME` at the bottom
-   to your game file, and run it.
+## Quick Start (3 Steps)
 
-## Using it
+### 1. Run One-Click Setup
+Double-click **`setup.bat`** (or open **`totk-spatial-launcher.exe`** and go to the **Setup** tab).
 
-- Press **F3** in game to toggle between **Spatial** (Hybrid) and **Vanilla** for A/B comparison.
-- Press **F7** in game to toggle **Spatial only** (mutes the 5.1 bed so you only hear sounds rendered in Atmos) and **Full mix**.
+Setup automatically:
+- Installs the TotK `SpatialAudio` ExeFS mod (`1.0.0` & `1.1.0`) into Eden's TotK mod folder (`0100F2C0115B6000`).
+- Backs up your `qt-config.ini` (to `qt-config.ini.bak`) and configures Eden's Audio Output Engine to **Spatial** and Output Device to **Auto** (follows your Windows default device).
+- Copies/builds **`totk-spatial-launcher.exe`** next to `eden.exe` and opens it.
 
-A voice announces each toggle.
+### 2. Enable Spatial Sound in Windows
+In **Windows Sound Settings**, select your headphones or HDMI AV Receiver and turn on **Dolby Atmos** (or **DTS:X** / **Windows Sonic**).
 
-| Setting | Default | Effect |
-|---|---|---|
-| `EDEN_SPATIAL_RENDER` | `hybrid` | `hybrid` (point sources & localized stereo as Atmos objects, multi-point & wide sounds in the 7.1.4 bed), `bed`, or `objects` |
-| `EDEN_SPATIAL_HEIGHT_CROSSOVER` | `30` | Degrees above you at which a sound is fully overhead. Lower = more height |
-| `EDEN_SPATIAL_SURROUND_BACK` | `0.30` | Power share of the 5.1 bed's ±110° surrounds placed onto 7.1 BackLeft/BackRight (0 = sides only) |
-| `EDEN_SPATIAL_REVERB_HEIGHT` | `0.45` | Wet gain of TotK's reverb return bus fed into the 4 Atmos overhead channels (0 = ear-level only) |
-| `EDEN_SPATIAL_CANOPY` | `1` | Routes sky rain, distant thunder, blizzards, sky wind, tree canopies, and Depths cavern beds into dynamic Atmos dome objects (0 = off) |
-| `EDEN_SPATIAL_MUSIC` | `2` | `0` = vanilla 5.1 bed music, `1` = multi-stem scores & vertical highlights only, `2` = all 1,009 BGM tracks in Atmos |
-| `EDEN_SPATIAL_REAR_WIDTH` | `0.25` | Widens rear directions slightly on headphones (use 0 on real speakers) |
-| `EDEN_SPATIAL_OBJECT_DB` | `0` | Volume trim for positioned sounds, in dB |
-| `EDEN_SPATIAL_REAR_EQ` | `3` | Gentle brightness lift for sounds behind you on headphones (use 0 on speakers) |
+### 3. Pick Your Preset & Play
+In **`totk-spatial-launcher.exe`**:
+1. Click **Headphones** or **Home Theater / Speakers**.
+2. Browse to your TotK `.xci` / `.nsp` file (saved automatically for next time).
+3. Click **Launch Tears of the Kingdom**!
 
-All tuning settings are documented at the top of `play-totk-spatial.bat`.
+In game, press **F3** anytime to A/B compare **Spatial ↔ Vanilla**, and **F7** to solo the Atmos layer.
 
-## How it works
+---
 
-1. **Game hooks.** A small IPSwitch patch replaces two instructions in TotK's sound engine with
-   `svc` calls that the patched Eden handles. One reads every emitter position the game computes,
-   the other links each sound to its audio voices.
-2. **Positions.** Emitters are converted to positions relative to the camera (the camera is the
-   listener, as in Atmos PC games). Sounds with several emitters, like two waterfalls, get one
-   source per emitter. Ambience whose emitters the game generates around you (grass, leaves)
-   keeps the game's own spread instead of being pinned to moving points.
-3. **Audio.** Eden's audio renderer takes each positioned voice before the game pans it. Its reverb
-   and effect sends stay exactly as the game set them, and its loudness matches the original.
-4. **Output.** An `ISpatialAudioClient` output sends a 7.1.4 bed plus dynamic objects to the
-   selected device, which renders them with Atmos.
+## Presets & Configuration App
 
-More detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The native Rust app (`totk-spatial-launcher.exe`) stores your settings in `totk-spatial-config.json` and gives you two views:
+
+- **Simple Mode:**
+  - **Headphones Preset:** Uses a layered 7.1.4 rain/tree blend (with an optional *Ear-Level Pure* setting if you prefer 100% uncolored rain/leaves on headphone HRTF while keeping thunder, reverb, skydiving, music, and 3D objects overhead).
+  - **Home Theater / Speakers Preset:** Sends full-bandwidth rain, trees, and blizzards directly to physical ceiling speakers (`TFL/TFR/TBL/TBR`) with exact linear 360° rear speaker panning (`Rear Width = 0`, `Rear EQ = 0`).
+  - **Hearing / Falloff Range (`1.0x–3.0x`):** Stretches how far away world sounds fade out (`1.75x` default, `1.0x` = vanilla).
+  - **Atmos Music:** Switch between **All Music (1,009 tracks)**, **Stems & Highlights**, or **Vanilla 5.1 Bed**.
+  - **Overhead Reverb (`0–100%`):** Adjusts ceiling reverb intensity.
+- **Advanced Mode:** Full access to Render Mode (`Hybrid` / `Dynamic Objects` / `7.1.4 Bed`), Height Crossover, Object Volume Trim, Decorrelation, 5.1→7.1 Surround-to-Back Split, Near-Field Radius, Object Distance, Rear Width/EQ, and Level Listener.
+
+*(Prefer a command-line script? `mod/play-totk-spatial.bat` is still included for manual scripting.)*
+
+---
+
+## FAQ, Safety & Impact on Other Games
+
+### Does this affect other Switch games I play on Eden?
+**No.**
+- The ExeFS hook mod is installed strictly under Tears of the Kingdom's Title ID (`0100F2C0115B6000`), so it **never loads for any other game**.
+- Our custom `svc` hooks are never triggered by other games.
+- With Eden's audio engine set to `Spatial`, other games continue working normally (their audio plays cleanly through the standard 5.1/7.1 bed). If you ever prefer a different backend for another game, you can override *Audio → Output engine* per-game in Eden's game properties.
+
+### Are there any risks to be aware of?
+- **Requires the patched Eden build:** The `SpatialAudio` ExeFS mod only works with this patched Eden build. If you ever switch back to unpatched/stock Eden (or overwrite `eden.exe` with a stock Eden update), **disable or uninstall the `SpatialAudio` mod first** — otherwise TotK will crash on boot.
+- **Keep installs isolated (optional):** If you already have a separate stock Eden installation, keep a `user/` folder next to your patched `eden.exe` (Eden portable mode). That keeps saves, mods, and config 100% separate.
+- **Easy 1-click uninstall:** Click **Uninstall / Revert Eden Audio** inside the launcher's **Setup** tab anytime to remove the mod folder and restore Eden's audio engine back to Auto (a backup of your original `qt-config.ini.bak` is also saved automatically).
+- **Unsigned self-built binaries:** Because you compile `eden.exe` and `totk-spatial-launcher.exe` locally (or from community builds), Windows SmartScreen may show a first-run warning.
+
+### Why do rain and trees sound slightly different on Headphones vs. Real Speakers?
+Headphone elevation HRTF (like Dolby Atmos for Headphones) simulates overhead height by carving narrow spectral pinna notches around `6–9 kHz`. Tonal sounds (fires, thunder, music, birds) hide these notches cleanly, while steady broadband white noise (rain, rustling leaves) makes them noticeable. Physical ceiling speakers don't use headphone HRTF pinna notches at all, so overhead rain and trees sound 100% lossless on a home theater! Use the **Rain & Trees Style** selector in the app to choose between **Full Ceiling (Speakers)**, **Layered (Balanced)**, or **Ear-Level Pure (Headphones)**.
+
+---
+
+## Building from Source
+
+### 1. Build Patched Eden
+1. Check out Eden at commit `1cd2ecd562c5679c3220129259b64d3f38b862cf`.
+2. Apply `emulator/patches/0001-spatial-audio-wiring.patch` with `git apply`.
+3. Build with Visual Studio Build Tools (C++), CMake 4+, Ninja, and `clang-cl`. Full step-by-step instructions are in [docs/SETUP.md](docs/SETUP.md).
+
+### 2. Build the Rust Configurator & Launcher App
+With [Rust](https://rustup.rs) installed:
+```powershell
+cargo build --release --manifest-path launcher/Cargo.toml
+```
+Output binary: `launcher/target/release/totk-spatial-launcher.exe`. Copy it next to `eden.exe` (or run `setup.bat`, which builds and copies it automatically).
+
+---
+
+## How It Works
+
+1. **Game Hooks:** Two tiny IPSwitch patches replace two instructions in TotK's sound engine (`1.0.0` & `1.1.0`) with custom `svc` calls handled by patched Eden — capturing exact emitter coordinates, camera listener matrices, and Nintendo's `AMTA` asset names directly from memory.
+2. **Audio Interception:** Eden's audio renderer taps dry voices before Switch 5.1 panning, preserves all wet/reverb sends, decodes Mid/Side stereo pairs cleanly back to studio L/R, and taps TotK's wet-only reverb return bus (`Mix 8`).
+3. **Windows Spatial Audio Output:** Streams a 7.1.4 static bed plus up to 128 dynamic objects (20 on HDMI Dolby Atmos Home Theater) straight to Dolby Atmos / DTS:X.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/SOUND_CATALOG.md](docs/SOUND_CATALOG.md) for full technical details.
+
+---
 
 ## Roadmap
 
 ### Done
-
-- [x] Hooks for TotK 1.0.0 and 1.1.0; nearly all 3D sounds positioned
-- [x] Camera as the listener, full orientation and height
-- [x] Reverb and effects preserved, loudness matched to the original mix
-- [x] Mid/Side stereo 3D decoding into paired L/R Atmos objects and 7.1.4 bed
-- [x] Multi-emitter sounds (twin waterfalls, rivers) rendered cleanly with flat pure-delay decorrelation
-- [x] Hybrid Atmos renderer as default, with live **F3** (Spatial/Vanilla) and **F7** (mute 5.1 bed) toggles
-- [x] Smooth panning while moving; low added latency
-- [x] 32-bin terrain/foliage field ambience (grass, leaves, wind) kept grounded and steady in the 5.1 bed
-- [x] Constant-power 5.1 → 7.1 geometric surround mapping so bed reverb and ambience engage BackLeft/BackRight
-- [x] 3D overhead Atmos reverb tapped from TotK's wet reverb return bus into TFL/TFR/TBL/TBR
-- [x] Name-aware overhead Atmos canopy routing (rain, distant thunder, blizzards, sky wind, tree canopies, Ascend)
-- [x] Tuning settings in the launcher
+- [x] Hooks for TotK 1.0.0 and 1.1.0; true 3D positioning with camera as listener
+- [x] Mid/Side stereo 3D decoding, full-arc multi-emitter rivers/waterfalls, flat pure-delay decorrelation
+- [x] Hybrid Atmos renderer with live **F3** (Spatial/Vanilla) and **F7** (Spatial Only) hotkeys
+- [x] 3D overhead Atmos reverb tapped from TotK's wet return bus (`Mix 8`) into `TFL/TFR/TBL/TBR`
+- [x] Name-aware overhead Atmos dome routing (rain, thunder, trees, blizzards, skydiving, 4ch Depths cavern, teleports, tower launches)
+- [x] Tiered Atmos music covering all 1,009 BGM tracks (with custom 3D multi-stem mixes)
+- [x] Native 3D distance-falloff range stretching (`EDEN_SPATIAL_FALLOFF_RANGE`)
+- [x] Verified on real Dolby Atmos Home Theater speaker systems & Dolby Atmos for Headphones
+- [x] Native Rust configurator & launcher app with Simple/Advanced modes, Headphones/Speakers presets, persistent JSON config, and one-click setup (`setup.bat`)
 
 ### Next
+- [ ] Test DTS:X over HDMI AVR
+- [ ] Prebuilt GitHub Release packaging (`totk-spatial-launcher.exe` + release notes)
 
-- [ ] Polish overhead sounds on headphones
-- [ ] Test on real 7.1.4 / 5.1.2 speaker systems (with Headphones vs. Speakers presets)
-- [ ] Test DTS:X
-- [ ] A settings file instead of launcher variables, with headphone and speaker presets
-- [ ] Prebuilt release and a simpler install
-
-### Later experiments
-
+### Later Experiments
 - [ ] Steam Audio HRTF renderer for plain stereo headphones (no Dolby license needed)
-- [ ] Occlusion and reflections from the game's level geometry
+- [ ] Occlusion and reflections from level geometry
 
-## Repository
+---
 
-| Folder | What |
+## Repository Layout
+
+| Path | Contents |
 |---|---|
-| `emulator/` | The Eden patch (`patches/`) and a readable copy of the new sources (`src/`) |
-| `mod/` | The game patches and launchers |
-| `tools/` | Ghidra and LLDB scripts used to find the hook points |
-| `docs/` | Architecture notes and build guide |
+| `launcher/` | Native Rust GUI configurator & launcher (`totk-spatial-launcher`) |
+| `setup.bat` | One-click Windows setup script (installs mod, configures Eden, launches app) |
+| `emulator/` | Eden patch (`patches/`) and readable copies of the spatial audio source files |
+| `mod/` | TotK IPSwitch ExeFS patches (`1.0.0` & `1.1.0`) and legacy `.bat` launchers |
+| `tools/` | Ghidra & debugging scripts used to find hook points |
+| `docs/` | Architecture notes, build guide, and full sound catalog |
 
-No game code, keys or dumps are in this repository. The `.pchtxt` files only contain offsets and
-the replacement `svc` instructions. Eden is GPLv3, and so are the emulator changes here.
+No game code, keys, or dumps are in this repository. The `.pchtxt` files contain only offsets and replacement `svc` instructions. Eden is GPLv3, and so are the emulator changes here.

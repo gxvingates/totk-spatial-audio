@@ -3012,10 +3012,10 @@ index c7141fd..9460d7e 100644
      std::array<uint64_t, 8> args;
 diff --git a/src/core/hle/kernel/svc/svc_totk_spatial.cpp b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
 new file mode 100644
-index 0000000..516b5e2
+index 0000000..1f92744
 --- /dev/null
 +++ b/src/core/hle/kernel/svc/svc_totk_spatial.cpp
-@@ -0,0 +1,1669 @@
+@@ -0,0 +1,1693 @@
 +// SPDX-FileCopyrightText: Copyright 2026 totk-spatial-audio contributors
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -3236,6 +3236,28 @@ index 0000000..516b5e2
 +std::unordered_map<std::string, u32> g_asset_diag;
 +Clock::time_point g_asset_diag_logged{};
 +
++// Broadband white/pink-noise canopy profile (EDEN_SPATIAL_CANOPY_PROFILE):
++//   0 = headphones (default): layered ear + gentle overhead 7.1.4 bed
++//   1 = speakers: full physical Atmos ceiling speakers (TFL/TFR/TBL/TBR)
++//   2 = ear: keep broadband rain/trees strictly on ear-level bed (100% lossless on headphones)
++int CanopyProfile() {
++    static const int profile = [] {
++        const char* v = std::getenv("EDEN_SPATIAL_CANOPY_PROFILE");
++        if (!v) {
++            return 0;
++        }
++        const std::string_view sv{v};
++        if (sv == "speakers" || sv == "speaker" || sv == "1") {
++            return 1;
++        }
++        if (sv == "ear" || sv == "vanilla" || sv == "2") {
++            return 2;
++        }
++        return 0;
++    }();
++    return profile;
++}
++
 +DomeSpec ClassifyDome(std::string_view name, bool has_3d, u8& bgm_tier_out) {
 +    bgm_tier_out = 0;
 +    if (name.empty()) {
@@ -3279,30 +3301,31 @@ index 0000000..516b5e2
 +    if (name == "Env_BaseNoise_Dungeon_Rear_R") {
 +        return mono_dome(+135.0f, 35.0f);
 +    }
-+    // 2) Rain: layered zero-delay 7.1.4 static bed.
-+    //    Near (2ch) keeps crisp foreground raindrop clarity grounded (~75% ear / ~25% TFL+TFR);
-+    //    Far (2ch) lifts the ambient sky wash into the overhead dome (~30% ear / ~70% TBL+TBR).
++    const int profile = CanopyProfile();
++    // 2) Rain: zero-delay 7.1.4 static bed (or ear-level vanilla bed when profile == 2).
++    //    Speakers preset feeds full physical ceiling speakers (+45 deg); Headphones preset layers
++    //    foreground rain at ~75% ear / ~25% TFL+TFR and ambient sky wash at ~30% ear / ~70% TBL+TBR.
 +    if (name.starts_with("Env_Rain_Near")) {
-+        return stereo_bed_dome(50.0f, 10.0f);
++        return profile == 2 ? DomeSpec{} : stereo_bed_dome(50.0f, profile == 1 ? 45.0f : 10.0f);
 +    }
 +    if (name.starts_with("Env_Rain_Far")) {
-+        return stereo_bed_dome(125.0f, 19.0f);
++        return profile == 2 ? DomeSpec{} : stereo_bed_dome(125.0f, profile == 1 ? 45.0f : 19.0f);
 +    }
 +    if (!has_3d && name.starts_with("Env_Rain_")) {
-+        return stereo_bed_dome(55.0f, 16.0f);
++        return profile == 2 ? DomeSpec{} : stereo_bed_dome(55.0f, profile == 1 ? 45.0f : 16.0f);
 +    }
 +    // 3) Distant thunder, Ascend whoosh, non-3D Supercell storm & non-3D ThunderFall
 +    if (name.starts_with("Env_FarawayThunder") || name.starts_with("Env_BrownNoise_Ascending") ||
 +        (!has_3d && (name.starts_with("Supercell_") || name.starts_with("ThunderFall")))) {
 +        return stereo_dome(55.0f, 60.0f);
 +    }
-+    // 4) Forest tree canopies: layered zero-delay 7.1.4 static bed (keeps broadband leaf rustle
-+    //    crisp and uncompressed while still lifting the canopy above ear level).
++    // 4) Forest tree canopies: zero-delay 7.1.4 static bed (speakers = full ceiling, headphones =
++    //    layered, ear = steady ear-level bed).
 +    if (name.starts_with("Env_ForestShake_Far")) {
-+        return stereo_bed_dome(75.0f, 12.0f);
++        return profile == 2 ? DomeSpec{} : stereo_bed_dome(75.0f, profile == 1 ? 38.0f : 12.0f);
 +    }
 +    if (name.starts_with("Env_ForestShake_Near") || name.starts_with("Env_ForestShake")) {
-+        return mono_bed_dome(0.0f, 17.0f);
++        return profile == 2 ? DomeSpec{} : mono_bed_dome(0.0f, profile == 1 ? 45.0f : 17.0f);
 +    }
 +    // 5) Skydiving, tower launch, blizzards & sky winds
 +    if (name == "Wind_Glide_Base_01") {
@@ -3315,7 +3338,7 @@ index 0000000..516b5e2
 +        return stereo_dome(50.0f, 55.0f);
 +    }
 +    if (name.starts_with("Env_SuperHeavySnow")) {
-+        return stereo_bed_dome(65.0f, 17.0f);
++        return profile == 2 ? DomeSpec{} : stereo_bed_dome(65.0f, profile == 1 ? 40.0f : 17.0f);
 +    }
 +    if (name.starts_with("Env_Wind_Global")) {
 +        return stereo_dome(65.0f, 45.0f);
@@ -3483,7 +3506,8 @@ index 0000000..516b5e2
 +                }
 +                if (ok && name.size() >= 2) {
 +                    res.ground_foliage =
-+                        name.starts_with("Env_GrassShake") || name.starts_with("Env_BushShake");
++                        name.starts_with("Env_GrassShake") || name.starts_with("Env_BushShake") ||
++                        (CanopyProfile() == 2 && name.starts_with("Env_ForestShake"));
 +                    res.is_bgm = name.starts_with("BGM_");
 +                    u8 t1 = 0, t2 = 0;
 +                    res.dome_with_3d = ClassifyDome(name, true, t1);

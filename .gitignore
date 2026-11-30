@@ -17,10 +17,15 @@ romfs/
 # Build output
 build/
 out/
+launcher/target/
 *.nss
 *.elf
 *.map
 /plugin/deploy/
+
+# Local agent notes & user config
+AGENTS.md
+totk-spatial-config.json
 
 # Editors / OS
 .vs/
